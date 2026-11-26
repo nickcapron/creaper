@@ -41,7 +41,7 @@ own Claude account; no API key needed.
 | **Read the project** | Overview (tempo, time signature, markers, regions, tracks, selection), track details (items, FX, sends), FX parameters, installed plugins |
 | **Compose** | Create tracks with instruments, MIDI items and notes; chord parts from symbols (`Am7`, `Cmaj7/E`) or Roman numerals (`ii7-V7/V-bVII`) in 11 voicings and 20 comping rhythms; basslines in 18 styles; motif-based melodies; genre drum grooves; a whole genre sketch in one call; sustain/mod/expression/pitch bend/aftertouch, program changes with bank select, reading and clearing controllers, markers and regions |
 | **Music theory** | Scales and modes spelled correctly, chord naming, Roman-numeral and harmony analysis (of symbols or your MIDI), key detection, cadences, progression suggestions, reharmonization, four-part voice leading and a rule checker, modulation routes, rhythms (clave, Euclidean, polyrhythms) |
-| **Plugins** | Browse installed plugins by kind, category and developer; load instruments and effects by loose name; read and set parameters by value or by label, several at once; list and load presets; split multi-output instruments onto tracks |
+| **Plugins** | Browse installed plugins by kind, category and developer; load instruments and effects by loose name; read and set parameters by value or by label, several at once (ReaEQ's band types too); list and load presets; split multi-output instruments onto tracks; copy a track with its whole FX chain; design a patch on Arturia's Prophet-5 V from a blueprint in real units |
 | **Sound library** | Save any plugin's current sound with a name and tags, browse, and recall it on any track in any project |
 | **Edit MIDI** | Quantize (grid, strength, swing), humanize, transpose, snap to a scale, set or ramp velocities, strum chords, legato, and motif development (diatonic transposition, inversion, retrograde, augmentation, harmony lines, sequences, negative harmony); on all notes, a pitch/time range, or what's selected in the MIDI editor |
 | **Automate** | Volume, pan and any plugin parameter: points, ramps (a filter sweep over the build) or LFOs (wobbles, tremolo), in real units; read and clear envelopes |
@@ -49,6 +49,7 @@ own Claude account; no API key needed.
 | **Vocals** | Uses the best source on your machine: chops real vocal samples into rhythmic, in-key chops; sings through VocalVST (a singing plugin) with the lyrics set, the notes captured and the take rendered for you; hands a melody and lyrics to singing synth apps (Synthesizer V, ACE Studio, VOCALOID, OpenUtau) as MIDI with the words on the notes; or sings lyrics itself as a talk box or vocoder from your computer's own voices |
 | **Record** | Audio interface inputs and MIDI devices; arm, monitor and set the record mode (input, resample the track's output, MIDI overdub/replace); record a bar range that stops by itself; pick, compare or explode takes. Claude warns you before REAPER asks which new files to keep, and waits while you answer |
 | **Save & deliver** | Save, save as, and snapshot copies; export the mix (or a region or bar range) to WAV/FLAC/MP3/OGG (Vorbis quality of your choice) with loudness and true peak checked and no clipping; stems for every track, lined up; a check that the ending suits its use (no fade or silence for tracks a game or playlist crossfades, a real ending for a finale, a tight stinger). Exports and mastering refuse a mix that clips, never changes level or is piercing, and say why (you can still ask for it anyway) |
+| **Sound effects** | A game's sound set built in layers on their own tracks (a crack, a thump, the sub, a noise thud, debris), each region exported as its own file and its variations (name, name_2 ...), levelled the way games level them (the loudest 300 ms, K-weighted) by name or pattern with the peaks held under a ceiling; a noise instrument of creaper's own that plays one burst per note (decay from 1 ms, filters and a sweep in Hz, the same noise on every render); a whole folder of a game's sounds measured in one call (level, length, low end, brightness, attack, decay) |
 | **Themes across songs** | Save a motif (a game's or album's signature theme) and place it in any later song, in that song's key and mode, slower, faster or in another octave |
 | **Arrange** | Tempo changes, ramps and time-signature changes over the song; markers and regions (add, rename, move, resize, recolor, delete); time selection, loop points and repeat; track templates; freeze and unfreeze heavy tracks |
 | **Samples & loops** | Search your sample folders by name, role, tempo and key, with each result checked by ear; place loops stretched to the project tempo and moved into key; build drum kits from any samples in REAPER's sampler, or name the genre and get a whole matched kit (one drum machine's hits, ranked by how they measure against the genre's drums) |
@@ -59,6 +60,10 @@ own Claude account; no API key needed.
 | **Check by measuring** | Claude can't hear, so it measures what a listener would notice: whether the song develops or just loops (bars that copy other bars, sections that copy earlier ones, the energy arc across sections, the length against the genre's form); whether a part plays like a performance or a machine (timing, accents, swing, fills); each track's level in every section against its role, and each drum's level on a one-track kit; how understandable a vocal's words are, alone and in the mix (STOI); whether each part is in tune; and a spectrogram picture of the song it can look at |
 | **Analyze** | Render the mix or one track and measure integrated/short-term loudness (LUFS), loudness range, true peak, clipping, crest factor, stereo correlation (including the low end), frequency balance by band and octave, harshness, sibilance and mud over time and narrow resonances, with a loudness timeline in bars |
 | **Control** | Play a range of bars, stop, move the cursor, undo, run any REAPER action |
+
+Claude Code keeps only the first 4,096 characters of a server's instructions, so creaper's
+are short: a map of the jobs, with each job's rules (a song, a mix, sound effects, vocals,
+recording...) coming from its `guide` tool when Claude starts that job.
 
 In Claude Desktop and Claude Code, creaper also adds five commands: **Compose in a genre**,
 **Critique the mix**, **Mix the song**, **Master the song** and **Design a sound**.
@@ -302,7 +307,7 @@ That line runs the installer as it is on `main` today. To run exactly the instal
 that was released with a version (the one you read), use the tagged one instead:
 
 ```powershell
-irm https://raw.githubusercontent.com/nickcapron/creaper/v0.63.1/install.ps1 | iex
+irm https://raw.githubusercontent.com/nickcapron/creaper/v0.64.0/install.ps1 | iex
 ```
 
 Either way the creaper it installs is the released version, and a Python installer it
@@ -313,7 +318,7 @@ downloads is only run if it's signed by the Python Software Foundation.
 You need Python 3.10 or newer.
 
 ```bash
-pip install https://github.com/nickcapron/creaper/archive/refs/tags/v0.63.1.zip
+pip install https://github.com/nickcapron/creaper/archive/refs/tags/v0.64.0.zip
 creaper setup
 ```
 
@@ -335,13 +340,13 @@ individual steps are below if you'd rather do them yourself.
 - `creaper[analysis]`: librosa's beat tracker, for finding the bars of reference tracks.
 
 ```bash
-pip install "creaper[ml] @ https://github.com/nickcapron/creaper/archive/refs/tags/v0.63.1.zip"
+pip install "creaper[ml] @ https://github.com/nickcapron/creaper/archive/refs/tags/v0.64.0.zip"
 ```
 
 **1. Install creaper** (manual steps)
 
 ```bash
-pip install https://github.com/nickcapron/creaper/archive/refs/tags/v0.63.1.zip
+pip install https://github.com/nickcapron/creaper/archive/refs/tags/v0.64.0.zip
 ```
 
 **2. Install the bridge script into REAPER**
@@ -540,7 +545,7 @@ HFC) are for non-commercial use only.
   server's environment.
 - **Updating:** on Windows, run the installer command again. Otherwise
   `pip install --upgrade https://github.com/nickcapron/creaper/archive/refs/tags/<version>.zip`
-  with the newest release's tag (for this README, `v0.63.1`),
+  with the newest release's tag (for this README, `v0.64.0`),
   then `creaper install-bridge` again and restart the bridge. A newly started bridge takes
   over from a running one, so you don't need to restart REAPER.
 
@@ -595,6 +600,10 @@ python -m venv .venv
 - `assets/make_brand.py`: regenerates the logo, banner and thumbnail in `assets/brand/`
 - `src/creaper/drums.py`: saved drum maps
 - `src/creaper/analysis.py`: loudness (ITU-R BS.1770-4 / EBU R128), true peak, spectrum, stereo
+- `src/creaper/jobs.py`, `guides/`: the jobs and each one's guide (the `guide` tool), `instructions.py` the short router
+- `src/creaper/sfx_tools.py`: sound-effect export (`export_regions`) and loudness by the loudest 300 ms
+- `src/creaper/plugin_design.py`: blueprints as a plugin synth's own parameter values (Prophet-5 V)
+- `src/creaper/reaper/creaper_noise_hit.jsfx`: the Noise Hit instrument, installed to REAPER's `Effects/creaper/`
 
 Issues and pull requests are welcome.
 

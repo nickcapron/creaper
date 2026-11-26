@@ -12,7 +12,7 @@
 
 $ErrorActionPreference = 'Stop'
 # The creaper release this installs (a tag, so what's installed is what was released).
-$Release = 'v0.63.1'
+$Release = 'v0.64.0'
 
 $ProgressPreference = 'SilentlyContinue'
 
