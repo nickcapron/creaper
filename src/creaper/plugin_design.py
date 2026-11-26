@@ -95,7 +95,25 @@ def _p5_from_design(bp: dict) -> dict:
     effects: list[dict] = []
 
     voices = bp.get("voices")
-    if voices in ("mono", "unison"):
+    heard = [o for o in (bp.get("osc1"), bp.get("osc2")) if o and o.get("level", 1)]
+    one_osc = len(heard) < 2      # one oscillator sounding (a sync lead's master is silent)
+    poly_mono = voices == "mono" and not bp.get("glide_ms") and one_osc
+    if poly_mono:
+        # Prophet-5 V's only mono is Unison: every voice stacked on the note, running free, so
+        # each note starts at a random phase between them. Fable measured short low thumps 20 dB
+        # apart from hit to hit (2026-11-24). Rendered in the rig (2026-11-25, eight repeats of
+        # one note): sub bass 19.8 dB apart in Unison, 0.0 played poly, the same tone. A saw
+        # bass (two oscillators) swung 5-6 dB either way, from its oscillators' free phase, and
+        # came out much darker poly (centroid 231 -> 147 Hz), so only one-oscillator sounds
+        # are played poly. A sync lead (one oscillator heard) swept cleanly poly; in Unison its
+        # brightness swung 3x with no sweep at all.
+        changes.append(_on("Unison", False))
+        approximate.append("mono is played poly (Unison off): this synth's only mono mode stacks every voice, "
+                           "which makes a low note's level random from note to note; overlapping notes will "
+                           "sound together, so write the line one note at a time")
+        if bp.get("legato"):
+            left_out.append("legato: only Unison mode has it here, and it makes low notes' levels random")
+    elif voices in ("mono", "unison"):
         changes.append(_on("Unison", True))
         cents = float(bp.get("unison_cents") or 0) if voices == "unison" else 0.0
         changes.append(_num("Detune", max(0.5, min(10.0, cents / 3)), 2))
@@ -103,9 +121,12 @@ def _p5_from_design(bp: dict) -> dict:
         changes.append(_num("Master Volume", -24.0, 1))
         approximate.append("Unison stacks every voice on the note: its Detune dial is set at a third of the cents asked "
                            "(not measured), and a mono sound gets the dial's lowest setting, which still spreads a little")
+        approximate.append("the stacked voices run free, so a low note's level varies from note to note (a "
+                           "two-oscillator saw bass measured 6 dB apart; a lone sine 20): check a low line's level "
+                           "over several notes")
     elif voices == "poly":
         changes.append(_on("Unison", False))
-    if bp.get("legato") is not None:
+    if bp.get("legato") is not None and not poly_mono:
         changes.append(_on("Legato", bool(bp["legato"])))
     if bp.get("glide_ms"):
         changes.append(_num("Glide", min(2.0, bp["glide_ms"] / 1000)))
@@ -113,7 +134,32 @@ def _p5_from_design(bp: dict) -> dict:
 
     o1, o2 = dict(bp.get("osc1") or {}), dict(bp.get("osc2") or {})
     swapped = False
-    if o1.get("wave") in ("triangle", "sine"):
+    pe = bp.get("pitch_env") or {}
+    rises = (pe.get("semitones") or 0) > 0
+    flt = bp.get("filter") or {}
+    # Poly-Mod moves VCO 1's pitch and nothing else (VCO 2 doesn't follow the filter envelope),
+    # so the oscillator a pitch envelope has to move goes on VCO 1.
+    rounded = False
+    if bp.get("osc_mod") == "sync" and o2:
+        # The generic blueprint syncs osc2 to osc1 and sweeps osc2; here VCO 1 is the one synced
+        # (to VCO 2), so the two trade places: the swept, synced one on VCO 1.
+        o1, o2 = o2, o1
+    elif rises and o1.get("wave") in ("triangle", "sine"):
+        # VCO 1 has no triangle or sine. A square (odd harmonics only, like a triangle) with the
+        # low pass closed to just over the note, following the key and opened by the pitch
+        # envelope as far as it raises the pitch, keeps the tone near a sine through the sweep.
+        # Unless the blueprint moves the filter itself or has noise (a closed filter would
+        # take the noise away): then its own filter stays and the square is buzzier.
+        if o2:
+            left_out.append(f"osc2 ({o2.get('wave', 'saw')}): VCO 2 is off, so the pitch envelope's VCO 1 is the only tone")
+        rounded = not flt.get("env_octaves") and not bp.get("filter_env") and not bp.get("noise") \
+            and flt.get("type") not in ("bp", "hp")
+        approximate.append(f"pitch envelope on a {o1['wave']}: this synth bends only VCO 1, which has no {o1['wave']}, so "
+                           "it's a square on VCO 1" + (" under a low pass closed to just over the note (following the keys and "
+                                                       "the sweep), which rounds it close to a sine" if rounded else
+                                                       ", under the blueprint's own filter: buzzier than asked"))
+        o1, o2 = {"wave": "square", "level": o1.get("level", 1.0)}, {}
+    elif o1.get("wave") in ("triangle", "sine"):
         # VCO 1 has saw and pulse only: the triangle lives on VCO 2.
         if o2:
             left_out.append(f"osc2 ({o2.get('wave', 'saw')}): VCO 2 is used for osc1's {o1['wave']}, which VCO 1 doesn't have")
@@ -128,6 +174,8 @@ def _p5_from_design(bp: dict) -> dict:
             changes.append(_num("VCO 1 Pulse Width", 100 * (0.5 if wave == "square" else 1 - float(o1.get("width", 0.5))), 1))
         if o1.get("level") is not None:
             changes.append(_num("VCO 1 Level", 10 * float(o1["level"]), 2))
+        if o1.get("semitones"):
+            changes.append(_num("VCO 1 Frequency", max(-24, min(36, int(round(o1["semitones"])))), 0))
         if o1.get("pwm"):
             changes.append(_on("MW/LFO VCO 1 Pulse Width Modulation", True))
             changes.append(_dial("Mod Wheel", min(1.0, float(o1["pwm"]))))
@@ -151,14 +199,19 @@ def _p5_from_design(bp: dict) -> dict:
         changes.append(_dial("VCO 2 Level", 0.0))
     if bp.get("osc_mod") == "sync":
         changes.append(_on("VCO 1 Sync", True))
-        approximate.append("sync: VCO 1 is locked to VCO 2, so the sweep comes from moving VCO 1's pitch (pitch_env, or "
-                           "VCO 1 Frequency), not VCO 2's")
+        approximate.append("sync: here VCO 1 is the one locked to VCO 2, so osc1 and osc2 trade places (the synced, "
+                           "swept one on VCO 1, the note's pitch from VCO 2)")
     elif bp.get("osc_mod"):
         left_out.append(f"osc_mod {bp['osc_mod']}: no ring modulator")
     if bp.get("noise") is not None:
         changes.append(_num("Noise Level", 10 * float(bp["noise"]), 2))
 
-    flt = bp.get("filter") or {}
+    if rounded:
+        # Closed to 1.5x the note: the square's third harmonic falls an octave past the cutoff (24 dB
+        # more on its own 9.5). With key follow the shown cutoff holds at C2 and doubles every octave.
+        cutoff = 1.5 * 440 * 2 ** ((36 - 69) / 12)
+        oct_up = pe["semitones"] / 12
+        flt = {"type": "lp24", "cutoff_hz": round(cutoff), "resonance": 0.0, "key_track": 1.0, "env_octaves": oct_up}
     if flt.get("type") in ("bp", "hp"):
         left_out.append(f"filter type {flt['type']}: this synth has one 24 dB low pass; put a filter on the track after it "
                         "(ReaEQ's high pass or band)")
@@ -168,13 +221,14 @@ def _p5_from_design(bp: dict) -> dict:
     if flt.get("key_track") is not None:
         follow = float(flt["key_track"]) >= 0.5
         changes.append(_on("Filter Key Follow", follow))
-        approximate.append("key follow is a switch here (all or nothing): on from 0.5 up")
+        if not rounded:
+            approximate.append("key follow is a switch here (all or nothing): on from 0.5 up")
     if flt.get("cutoff_hz") is not None:
         hz = float(flt["cutoff_hz"])
         if hz > P5["cutoff_max_hz"]:
             approximate.append(f"cutoff {hz:g} Hz: the dial tops out at {P5['cutoff_max_hz']:g} Hz, which is fully open")
         changes.append(_num("Filter Frequency", min(hz, P5["cutoff_max_hz"]), 0))
-        if follow:
+        if follow and not rounded:
             approximate.append(f"with key follow on, the cutoff is {min(hz, P5['cutoff_max_hz']):g} Hz at "
                                f"{P5['key_follow_reference']} and doubles every octave up")
     if flt.get("resonance") is not None:
@@ -189,14 +243,14 @@ def _p5_from_design(bp: dict) -> dict:
         left_out.append("velocity to the filter: its modulation routing isn't reachable from here")
     changes += _p5_envelope("VCF", bp.get("filter_env") or {}) + _p5_envelope("VCA", bp.get("amp_env") or {})
 
-    pe = bp.get("pitch_env") or {}
     if pe.get("semitones"):
         if pe["semitones"] < 0:
             left_out.append("a pitch envelope that rises to the note: Poly-Mod only raises the pitch")
         else:
             changes += [_on("Freq 1", True), _num("Filter Envelope", min(10.0, pe["semitones"] / P5["polymod_semitones_per_unit"]), 2)]
             approximate.append("the pitch envelope is Poly-Mod from the FILTER envelope to VCO 1: it shares that envelope's "
-                               "decay, and VCO 2 doesn't move")
+                               "decay" + (", and VCO 2 doesn't move" if o2 and o2.get("level", 1) and not
+                                          bp.get("osc_mod") == "sync" else ""))
             if pe.get("decay_ms") is not None and not (bp.get("filter_env") or {}).get("decay_ms"):
                 changes += _p5_envelope("VCF", {"decay_ms": pe["decay_ms"], "sustain": 0.0})
 

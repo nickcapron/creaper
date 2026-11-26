@@ -114,5 +114,40 @@ def test_game_sound_rules_are_in_the_guide():
     for asked in ("game sounds", "game"):
         name, how = sound_design.find_technique(asked)
         assert name == "game sounds"
-    for rule in ("one key", "never buzzes", "tritone", "plate", "frequent ticks -14"):
+    for rule in ("one key", "never buzzes", "tritone", "plate", "loudness_lu by name", "frequent ticks quietest"):
         assert rule in how, rule
+
+
+def test_mono_without_glide_is_played_without_unison():
+    """Fable, 2026-11-24: Unison's stacked free-running voices made short low thumps 20 dB apart
+    from hit to hit. Only a glide needs the one stacked voice."""
+    v, d = values({"voices": "mono", "legato": True, "osc1": {"wave": "sine", "level": 1.0}})
+    assert v["Unison"] == "Off" and "Legato" not in v and "Master Volume" not in v
+    assert any("played poly" in a for a in d["approximate"]) and any("legato" in x for x in d["left_out"])
+    v, _ = values({"voices": "mono", "legato": True, "glide_ms": 60, "osc1": {"wave": "saw", "level": 1.0}})
+    assert v["Unison"] == "On" and v["Legato"] == "On"
+    # Rig, 2026-11-25: a two-oscillator saw bass swung 5-6 dB either way and came out darker
+    # played poly, so it keeps Unison; an osc2 turned off counts as one oscillator
+    two = {"voices": "mono", "osc1": {"wave": "saw", "level": 1.0}, "osc2": {"wave": "square", "level": 0.8}}
+    v, d = values(two)
+    assert v["Unison"] == "On" and any("varies from note to note" in a for a in d["approximate"])
+    v, _ = values({**two, "osc2": {"wave": "square", "level": 0}})
+    assert v["Unison"] == "Off"
+
+
+def test_a_pitch_envelope_moves_the_tone_that_sounds():
+    """A game sound job, 2026-11-25: a sine with a pitch envelope never moved, since the sine sat on
+    VCO 2 and Poly-Mod bends only VCO 1. Rig, same day: the synth kick now falls 135 -> 33 Hz
+    (flat at 32 before), the explosion 165 -> 43, the sync lead sweeps 1570 -> 740 Hz."""
+    v, d = values(sound_design.SOUNDS["synth kick"]["blueprint"])
+    assert v["VCO 1 Square"] == "On" and v["VCO 1 Level"] == 10.0 and v["VCO 2 Level"] == 0.0 and "VCO 2 Triangle" not in v
+    assert v["Freq 1"] == "On" and v["Filter Key Follow"] == "On" and v["Filter Frequency"] == 98
+    assert v["Filter Envelope Modulation"] == pytest.approx(30 / 12 / pd.P5["env_octaves_per_unit"], abs=0.01)
+    assert any("rounds it close to a sine" in a for a in d["approximate"])
+    v, d = values(sound_design.SOUNDS["explosion"]["blueprint"])     # moves its own filter and has noise: kept
+    assert v["VCO 1 Square"] == "On" and v["Filter Frequency"] == 220 and any("buzzier" in a for a in d["approximate"])
+    v, d = values(sound_design.SOUNDS["sync lead"]["blueprint"])
+    assert v["VCO 1 Sync"] == "On" and v["VCO 1 Level"] == 10.0 and v["VCO 1 Frequency"] == 12 and v["VCO 2 Level"] == 0.0
+    assert v["Unison"] == "Off"                     # one oscillator heard: its Unison drifted 3x with no sweep
+    v, _ = values({"osc1": {"wave": "sine", "level": 1.0}})                 # no pitch envelope: the triangle on VCO 2
+    assert v["VCO 2 Triangle"] == "On" and v["VCO 1 Level"] == 0.0

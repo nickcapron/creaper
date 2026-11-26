@@ -78,6 +78,15 @@ def install_bridge(resource_dir: Path, autostart: bool = True, chat: bool = True
             with resources.as_file(script) as source:
                 shutil.copyfile(source, target_dir / script.name)
             print(f"Installed {target_dir / script.name}")
+        elif script.name.endswith(".jsfx"):
+            # creaper's own effects and instruments (the noise hit) go where REAPER looks for
+            # JSFX: Effects/creaper/<name>, loaded as "JS: creaper/<name>"
+            effects = resource_dir / "Effects" / "creaper"
+            effects.mkdir(parents=True, exist_ok=True)
+            name = script.name.removeprefix("creaper_")
+            with resources.as_file(script) as source:
+                shutil.copyfile(source, effects / name)
+            print(f"Installed {effects / name}")
     target = target_dir / "creaper_bridge.lua"
     config = write_chat_config(resource_dir / "creaper")
     claude = json.loads(config.read_text(encoding="utf-8"))["claude"]

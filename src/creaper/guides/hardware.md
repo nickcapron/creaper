@@ -1,0 +1,21 @@
+A hardware synth or effects device, played by creaper through the user's audio interface.
+
+- Start with setup_hardware when the user mentions one: it checks REAPER's audio and MIDI
+  settings and walks the user through fixing them. scan_hardware finds connected devices,
+  save_hardware keeps one (list_hardware, forget_hardware); test_hardware checks a note
+  gets through; midi_panic stops stuck notes; calibrate_hardware_latency once per setup.
+- Ask the user for one physical action per message (a cable, a knob, a button) and wait.
+- Before any recording, set the interface's input level with the user:
+  setup_hardware(action="level").
+- The synth's sound: sound_design_guide(sound, synth=) first (the method and recipe, in the
+  synth's own values when it has a profile: hardware_profile). Then write_hardware_program
+  or set_hardware_params; read_hardware_patch reads what's on it; load_hardware_sound and
+  save_hardware_sound move sounds in and out of creaper's library.
+- After every change to the synth's sound (set_hardware_params, load_hardware_sound) run
+  audition_hardware: it records the synth, the only way you hear it.
+- In a song the part lives on a create_hardware_track pair, and load_hardware_sound with
+  track and bar writes the sound into the song so the part recalls it.
+- Before mixing, measuring or exporting, print_hardware every hardware part: offline
+  renders can't hear the synth, so an unprinted part is silent in every measurement and
+  in the export.
+- Recording settings and inputs: list_inputs, set_record_settings (guide("record")).

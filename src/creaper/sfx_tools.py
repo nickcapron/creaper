@@ -16,13 +16,17 @@ import soundfile as sf
 from pydantic import Field
 from scipy import signal
 
-from . import export_tools  # the module, not its names: it may still be loading (circular import)
+from . import analysis, export_tools  # export_tools as the module, not its names: it may still be loading (circular import)
 from .server import call, confirm_with_user, tool
 
 HEAD_FLOOR_DB = -50.0      # below the peak: where a sound "starts"
 PREROLL_MS = 1.0           # kept before the start, faded in so it can't click
 TAIL_FLOOR_DB = -80.0      # below the peak: a tail this quiet has died away
-CUT_TAIL_DB = -50.0        # a region ending louder than this (re peak) cuts the sound off
+CUT_TAIL_DB = -50.0        # a region ending louder than this (re peak) cuts the sound off: its end is faded
+# A real game's own one-shots end 49-57 dB under their peak. An end faded over 24 ms from
+# 40-50 dB down isn't heard as a cut, so it is faded and reported on the file, not a problem.
+# Louder than this, the sound is audibly stopped short (a game sound job, 2026-11-25, had ends at 15-39).
+AUDIBLE_CUT_DB = -40.0
 NOISE_WINDOW_S = 0.01      # hiss is measured as the peak of 10 ms stretches
 NOISE_MARGIN_DB = 9.0      # a recorded sound ends where it sinks to this far over the hiss
 NOISE_MAX_DBFS = -60.0     # a quietest stretch louder than this is sound, not a recording's hiss
@@ -105,7 +109,8 @@ def tail_state(audio: np.ndarray, noise_db: float | None = None) -> dict:
     end = level[-max(1, len(level) // 100):].max()
     below = round(float(level.max() - end), 1)
     in_hiss = noise_db is not None and end <= noise_db + NOISE_MARGIN_DB
-    return {"end_db_below_peak": below, "cut_off": below < -CUT_TAIL_DB and not in_hiss}
+    cut = below < -CUT_TAIL_DB and not in_hiss
+    return {"end_db_below_peak": below, "cut_off": cut, "audible": cut and below < -AUDIBLE_CUT_DB}
 
 
 def trim_tail(audio: np.ndarray, floor_db: float = TAIL_FLOOR_DB, noise_db: float | None = None,
@@ -128,6 +133,173 @@ def trim_tail(audio: np.ndarray, floor_db: float = TAIL_FLOOR_DB, noise_db: floa
     if fade > 1:
         out[-fade:] *= (0.5 + 0.5 * np.cos(np.linspace(0, np.pi, fade)))[:, None]
     return out
+
+
+SUB_HZ, BODY_HZ = 80.0, 300.0
+SUB_ONLY_PCT, THIN_BODY_PCT = 90.0, 5.0
+
+
+def low_end(audio: np.ndarray, fs: int) -> dict:
+    """Where a one-shot's weight is: its energy below 80 Hz (sub) and at 80-300 Hz (body),
+    as percentages of the whole. A boom that is 90% sub with under 5% body is a pitched
+    sine: on a real game it was heard as cheap and fake, and small speakers can barely
+    play it (a real game's first plugin artillery measured 96-97% / 2%; the rebuilt one
+    the player liked, 80-84% / 7-16%). Its far-off blasts measure like the sine (95-97% /
+    3-4%), dark on purpose, so the warning names that exception: no measure tried (tone
+    against noise in the low end) told the two apart."""
+    mono = np.asarray(audio, dtype=float).mean(axis=1) if np.ndim(audio) > 1 else np.asarray(audio, dtype=float)
+    power = np.abs(np.fft.rfft(mono)) ** 2
+    freqs = np.fft.rfftfreq(len(mono), 1 / fs)
+    total = float(power.sum()) or 1e-20
+    sub = 100 * float(power[freqs < SUB_HZ].sum()) / total
+    body = 100 * float(power[(freqs >= SUB_HZ) & (freqs < BODY_HZ)].sum()) / total
+    return {"sub_pct": round(sub, 1), "body_pct": round(body, 1),
+            "pitched_sub": sub >= SUB_ONLY_PCT and body < THIN_BODY_PCT}
+
+
+def hit_shape(audio: np.ndarray, fs: int) -> dict:
+    """A one-shot's shape, to compare a new set against a game's own: brightness_hz (the
+    spectral centroid of the whole file), attack_ms (from 30 dB under its peak to 3 dB under,
+    in 1 ms steps) and decay_ms (from its peak until it stays 20 dB under: what a blueprint's
+    decay means). A game sound job (2026-11-25) had only levels and low end from a folder."""
+    mono = np.asarray(audio, dtype=float).mean(axis=1) if np.ndim(audio) > 1 else np.asarray(audio, dtype=float)
+    n = max(1, fs // 1000)
+    frames = mono[: len(mono) // n * n].reshape(-1, n)
+    if not len(frames):
+        return {}
+    level = 10 * np.log10((frames ** 2).mean(axis=1) + 1e-20)
+    top = int(np.argmax(level))
+    start = int(np.flatnonzero(level[: top + 1] > level[top] - 30)[0])
+    near = int(np.flatnonzero(level[start: top + 1] > level[top] - 3)[0]) + start
+    loud = np.flatnonzero(level[top:] > level[top] - 20)
+    spec = np.abs(np.fft.rfft(mono)) ** 2
+    f = np.fft.rfftfreq(len(mono), 1 / fs)
+    return {"brightness_hz": round(float((spec * f).sum() / (spec.sum() or 1e-20))),
+            "attack_ms": near - start, "decay_ms": int(loud[-1]) + 1 if len(loud) else 0}
+
+
+LOUD_WINDOW_S = 0.3        # a one-shot's level: its loudest 300 ms
+END_FADE_MS = 24.0         # the fade on a sound its region cuts off (Fable added 24 ms by hand)
+HEAVY_LIMIT_DB = 6.0       # more limiting than this to reach a loudness flattens the hit
+MAX_LIMIT_DB = 18.0        # and past this it stops trying: the sound is too short or spiky for the target
+LIMIT_LOOKAHEAD_MS = 1.5
+LIMIT_RELEASE_MS = 60.0
+
+
+def loudest_300ms_lu(audio: np.ndarray, fs: int) -> float | None:
+    """A one-shot's loudness as game audio levels it: the loudest 300 ms through the
+    BS.1770 loudness curve (K-weighting), channels summed, in LUFS. The game's own
+    sound tool levels by this; creaper's export only set peaks and analyze_sample's level_db
+    is unweighted RMS from the onset, so Fable's set came out up to 3 dB off target
+    (2026-11-24). This is the standard's filter (as engines' loudness meters use).
+    That game's tool approximates it (a 38 Hz high-pass with Q 0.707 where
+    the standard has 0.5) and reads low sounds louder: over the game's 84 files, 0.6 dB
+    on average and up to 2.6 dB on booms, bolts and hits within 0.3 (Fable, 2026-11-25).
+    Stereo reads 3 dB over the same sound in mono. None for silence or no audio."""
+    a = np.asarray(audio, dtype=float)
+    a = a[:, None] if a.ndim == 1 else a
+    if a.shape[0] == 0:
+        return None
+    sos = analysis.k_weighting_sos(fs)
+    power = sum(np.square(signal.sosfilt(sos, a[:, c])) for c in range(a.shape[1]))
+    w = max(1, int(LOUD_WINDOW_S * fs))
+    if len(power) <= w:
+        mean = float(np.mean(power)) if len(power) else 0.0
+    else:
+        cs = np.concatenate([[0.0], np.cumsum(power)])
+        mean = float(((cs[w:] - cs[:-w]) / w).max())
+    return None if mean <= 1e-20 else round(-0.691 + 10 * math.log10(mean), 2)
+
+
+def peak_limit(audio: np.ndarray, fs: int, ceiling_db: float) -> tuple[np.ndarray, float]:
+    """Holds the peaks at the ceiling with a 1.5 ms look-ahead and a 60 ms release, so a
+    sound can be made louder than its peak allows without clipping. Returns the audio and
+    the deepest gain reduction (dB, 0 if none was needed)."""
+    c = 10 ** (ceiling_db / 20)
+    level = np.abs(audio).max(axis=1) if audio.ndim > 1 else np.abs(audio)
+    need = np.minimum(1.0, c / np.maximum(level, 1e-12))
+    if need.min() >= 1.0:
+        return audio, 0.0
+    la = max(1, int(LIMIT_LOOKAHEAD_MS / 1000 * fs))
+    padded = np.concatenate([need, np.ones(la)])
+    ahead = np.lib.stride_tricks.sliding_window_view(padded, la + 1).min(axis=1)[: len(need)]
+    step = 1 - math.exp(-1 / (LIMIT_RELEASE_MS / 1000 * fs))
+    g = np.empty_like(ahead)
+    prev = 1.0
+    for i, v in enumerate(ahead):          # down at once, back up slowly
+        prev = v if v < prev else prev + (v - prev) * step
+        g[i] = prev
+    # smoothing over the look-ahead keeps every sample under its own limit: each value
+    # averaged was the minimum of a window that included this sample
+    g = np.convolve(np.concatenate([np.ones(la), g]), np.ones(la + 1) / (la + 1), mode="valid")[: len(g)]
+    g = np.minimum(g, need)
+    out = audio * (g[:, None] if audio.ndim > 1 else g)
+    return out, round(float(-20 * math.log10(g.min())), 1)
+
+
+def level_to(audio: np.ndarray, fs: int, target_lu: float, ceiling_db: float) -> tuple[np.ndarray, dict]:
+    """Sets a one-shot's loudest 300 ms to target_lu with its peak held at ceiling_db,
+    limiting when the target needs more than the peak allows, never more than
+    MAX_LIMIT_DB. A target it can't reach is not forced: the sound is written with at
+    most HEAVY_LIMIT_DB of limiting (the loudest that keeps its hit) and reported short.
+    Returns the audio and what was done: gain_db, limited_db, the loudness reached."""
+    now = loudest_300ms_lu(audio, fs)
+    if now is None:
+        return audio, {}
+    peak = 20 * math.log10(float(np.abs(audio).max()))
+
+    def gain_for(limit_db: float) -> float:   # the limiter's deepest cut is how far the raised peak passes the ceiling
+        return ceiling_db + limit_db - peak
+
+    most = gain_for(MAX_LIMIT_DB)
+    gain = min(target_lu - now, most)
+    for _ in range(6):                     # limiting takes some loudness back: aim again
+        out, limited = peak_limit(audio * 10 ** (gain / 20), fs, ceiling_db)
+        reached = loudest_300ms_lu(out, fs) or target_lu
+        nxt = min(gain + target_lu - reached, most)
+        if abs(reached - target_lu) < 0.05 or abs(nxt - gain) < 0.01:   # there, or held at the cap
+            break
+        gain = nxt
+    reached = loudest_300ms_lu(out, fs)
+    short = reached is not None and reached < target_lu - 0.5
+    if short and gain > gain_for(HEAVY_LIMIT_DB):    # out of reach: don't crush it trying
+        gain = gain_for(HEAVY_LIMIT_DB)
+        out, limited = peak_limit(audio * 10 ** (gain / 20), fs, ceiling_db)
+        reached = loudest_300ms_lu(out, fs)
+    done = {"gain_db": round(gain, 1), "limited_db": limited, "loudest_300ms_lu": reached}
+    if short and reached is not None:
+        done["short_of_target_lu"] = round(target_lu - reached, 1)
+    return out, done
+
+
+def fade_end(audio: np.ndarray, fs: int, ms: float = END_FADE_MS) -> np.ndarray:
+    n = min(int(ms / 1000 * fs), len(audio) // 4)
+    if n < 2:
+        return audio
+    out = audio.copy()
+    ramp = 0.5 + 0.5 * np.cos(np.linspace(0, np.pi, n))
+    out[-n:] *= ramp[:, None] if out.ndim > 1 else ramp
+    return out
+
+
+def _target_for(name: str, loudness_lu: float | dict | None) -> float | None:
+    """A region's loudness target: its exact name first, then the most specific pattern
+    that matches (the longest), so {'hit_*': -15, 'hit_heavy': -12} gives hit_heavy -12."""
+    if loudness_lu is None or isinstance(loudness_lu, (int, float)):
+        return loudness_lu
+    for key, lu in loudness_lu.items():
+        if name.lower() == key.lower():
+            return float(lu)
+    hits = [(len(key), lu) for key, lu in loudness_lu.items() if _matches(name, [key])]
+    return float(max(hits, key=lambda h: h[0])[1]) if hits else None
+
+
+def _unmatched(names: list[str], loudness_lu: float | dict | None) -> list[str]:
+    """The names or patterns in loudness_lu that no exported region matched (a typo)."""
+    if not isinstance(loudness_lu, dict):
+        return []
+    return [key for key in loudness_lu
+            if not any(n.lower() == key.lower() or _matches(n, [key]) for n in names)]
 
 
 def normalize_peak(audio: np.ndarray, peak_db: float) -> tuple[np.ndarray, float]:
@@ -172,7 +344,18 @@ def export_regions(
     loops: Annotated[list[str] | None, Field(description=(
         "Regions that loop (by name or pattern, e.g. 'crowd_bed*', 'skate_stride'): made seamless by crossfading "
         "what follows the region into its start, so leave the sound running a little past the region's end"))] = None,
-    peak_db: Annotated[float | None, Field(le=0, description="Peak level for one-shots (loops keep their level)")] = -1.0,
+    cut_ends: Annotated[list[str] | None, Field(description=(
+        "Regions meant to stop short (by name or pattern): their end is faded over 24 ms and not reported as a "
+        "cut tail"))] = None,
+    peak_db: Annotated[float | None, Field(le=0, description=(
+        "Peak level for one-shots (loops keep their level). With loudness_lu, the ceiling the peaks are held "
+        "under instead. None: keep the level the project gives (still held under -1 dBFS)"))] = -1.0,
+    loudness_lu: Annotated[float | dict[str, float] | None, Field(description=(
+        "Level one-shots by loudness, as games do: each file's loudest 300 ms, K-weighted (LUFS), set to this. "
+        "One number for all, or by name or pattern, e.g. {'bolt_*': -14.5, 'hit_*': -15} (an exact name beats a "
+        "pattern, a longer pattern a shorter); unlisted ones keep peak_db's normalising and are reported. Peaks "
+        "stay under peak_db: a limiter holds them when the target needs it. A stereo file reads 3 dB louder "
+        "than the same sound in mono"))] = None,
     sample_rate: Annotated[int, Field(description="e.g. 44100 or 48000")] = 44100,
     bit_depth: Annotated[Literal[16, 24, 32], Field(description="24 for game audio")] = 24,
     loop_crossfade_s: Annotated[float, Field(gt=0, le=5, description="Length of the loop seam's crossfade")] = 1.0,
@@ -183,12 +366,14 @@ def export_regions(
     One-shots: mono unless listed in `stereo`, DC removed, the silence before the sound
     cut so it starts within a millisecond of the file start, trailing silence dropped,
     peak set to peak_db, and a warning when the region cuts the sound off before it
-    dies away. Recorded sounds (a printed hardware synth) carry hiss: it's measured in
+    dies away, or when a one-shot is nearly all a sine under 80 Hz (a boom with no body). Recorded sounds (a printed hardware synth) carry hiss: it's measured in
     the gaps between regions and each one-shot ends where it sinks into it, so leave a
     second of nothing between regions. Loops: seamless (crossfaded seam, no fade at
-    either end), their length reported. 16-bit files are dithered; 24-bit aren't. Put each sound in its own region
+    either end), their length reported. Every one-shot reports loudest_300ms_lu, so there's
+    no need to measure the files again; a region that cuts its sound off gets a 24 ms fade
+    as well as the warning. 16-bit files are dithered; 24-bit aren't. Put each sound in its own region
     with a little room after it (for its tail), then call this once; for a game's set
-    whose sounds differ in size, once per size with its own peak_db (sound_design_guide
+    whose sounds differ in size, one call with loudness_lu by name (sound_design_guide
     'game sounds')."""
     overview = call("get_project_overview")
     all_regions = overview.get("regions", [])
@@ -261,14 +446,48 @@ def export_regions(
                     problems.append(f"{region['name']}: recorded quietly, its hiss is only {over:g} dB under the sound "
                                     "and will be heard once it's turned up: record it louder (a hardware synth: "
                                     "setup_hardware action='level', or a louder patch) and print again")
-            if peak_db is not None:
+            if tail["cut_off"]:
+                sound = fade_end(sound, fs)
+            target = _target_for(region["name"], loudness_lu)
+            ceiling = -1.0 if peak_db is None else peak_db
+            if target is not None:
+                sound, done = level_to(sound, fs, target, ceiling)
+                entry.update(done)
+                if done.get("short_of_target_lu"):
+                    problems.append(f"{region['name']}: can't reach {target:g} LUFS under a {ceiling:g} dBFS ceiling "
+                                    "without crushing it (too short or too spiky to be that loud), so it was written "
+                                    f"at {done['loudest_300ms_lu']:g} with {done['limited_db']:g} dB of limiting: "
+                                    "give it more body or length, or lower the target")
+                elif done.get("limited_db", 0) > HEAVY_LIMIT_DB:
+                    problems.append(f"{region['name']}: reaching {target:g} LU took {done['limited_db']:g} dB of "
+                                    f"limiting under {ceiling:g} dBFS, which flattens its hit: a lower target, or "
+                                    "a design with more body and less of a lone spike")
+            elif peak_db is not None:
                 sound, gain = normalize_peak(sound, peak_db)
                 entry["gain_db"] = round(gain, 1)
+            else:              # level kept: DC removal can lift a low sound's peak over the ceiling
+                peak = float(np.abs(sound).max())
+                if peak > 10 ** (ceiling / 20):
+                    sound = sound * (10 ** (ceiling / 20) / peak)
+                    entry["turned_down"] = True
+            if target is None:
+                entry["loudest_300ms_lu"] = loudest_300ms_lu(sound, fs)
             entry.update(length_s=round(len(sound) / fs, 3), head_trimmed_ms=round(cut_ms, 1))
+            weight = low_end(sound, fs)
+            if weight["pitched_sub"]:
+                entry["pitched_sub"] = True
+                problems.append(f"{region['name']}: {weight['sub_pct']:g}% of it is below 80 Hz and only "
+                                f"{weight['body_pct']:g}% at 80-300 Hz, a pitched sine more than a boom: it reads "
+                                "as a cheap synth tone and small speakers drop it. Unless it's a blast far off "
+                                "(dark on purpose), layer it: a noise crack, a chest thump at 100-200 Hz and a "
+                                "low-passed noise thud (sound_design_guide 'battle sounds')")
             if tail["cut_off"]:
+                entry["end_faded_db_below_peak"] = tail["end_db_below_peak"]
+            if tail["audible"] and not _matches(region["name"], cut_ends):
                 entry["tail_cut_off"] = True
                 problems.append(f"{region['name']}: the region ends while the sound is still {tail['end_db_below_peak']:g} "
-                                "dB under its peak: lengthen the region so the tail can die away")
+                                f"dB under its peak (faded over its last {END_FADE_MS:g} ms): lengthen the region "
+                                "so the tail can die away (or name it in cut_ends if it's meant to stop short)")
         if bit_depth == 16:
             lsb = 1 / 32768
             rng = np.random.default_rng(0)
@@ -281,6 +500,17 @@ def export_regions(
         files.append(entry)
     result: dict = {"folder": str(out_dir), "exported": len(files), "files": files,
                     "format": f"WAV {bit_depth}-bit {fs} Hz"}
+    if isinstance(loudness_lu, dict):
+        one_shots = [r["name"] for r in chosen if not _matches(r["name"], loops)]
+        unmatched = _unmatched(one_shots, loudness_lu)
+        if unmatched:
+            result["loudness_unmatched"] = unmatched
+            problems.append("loudness_lu names that match no region (a typo?): " + ", ".join(unmatched))
+        untargeted = [n for n in one_shots if _target_for(n, loudness_lu) is None]
+        if untargeted:
+            how = f"normalised to a {peak_db:g} dBFS peak" if peak_db is not None else "left at the project's level"
+            problems.append(f"no loudness target for {', '.join(untargeted)}, so {how}, not levelled with the "
+                            "rest: add them to loudness_lu if they belong to the set")
     if noise is not None:
         result["recording_hiss_dbfs"] = round(noise, 1)
         result["note"] = ("These are recordings with hiss under them: each one-shot ends where it sinks into the "

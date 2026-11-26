@@ -27,6 +27,38 @@ def test_tail_cut_off_is_noticed_and_silence_dropped():
     assert len(x.trim_tail(np.concatenate([sound, np.zeros((FS, 1))]))) < len(sound) + 10
 
 
+def test_an_end_already_far_down_is_faded_without_a_warning():
+    """A game sound job, 2026-11-25: every end 40-50 dB under the peak was reported as a cut tail, though
+    its 24 ms fade isn't heard (the game's own one-shots end 49-57 dB down)."""
+    t = np.arange(int(0.5 * FS)) / FS
+    tone = (np.sin(2 * np.pi * 200 * t) * 10 ** (-45 / 20 * t / 0.5))[:, None]     # 45 dB down by its end
+    state = x.tail_state(tone)
+    assert state["cut_off"] and not state["audible"]
+    loud = (np.sin(2 * np.pi * 200 * t) * 10 ** (-20 / 20 * t / 0.5))[:, None]
+    assert x.tail_state(loud)["audible"]
+
+
+def test_cut_ends_names_the_sounds_meant_to_stop_short(tmp_path, monkeypatch):
+    renders = tmp_path / "r"
+    renders.mkdir()
+    total = np.zeros((int(3 * FS), 1))
+    for k in (0, 1):
+        total[k * FS: k * FS + int(0.6 * FS), 0] += 0.5 * np.sin(np.arange(int(0.6 * FS)) / 7)   # both cut at 0.5 s
+    sf.write(str(renders / "r.wav"), total, FS, subtype="FLOAT")
+    regions = [{"name": "radio_off", "start": {"seconds": 0.0}, "end": {"seconds": 0.5}},
+               {"name": "hum", "start": {"seconds": 1.0}, "end": {"seconds": 1.5}}]
+    monkeypatch.setattr(x, "call", lambda cmd, **kw: {"get_project_overview": {"regions": regions}, "project_paths": {},
+                                                      "render_audio": {"files": [str(renders / "r.wav")]}}[cmd])
+    monkeypatch.setattr(x.export_tools, "_check_renders", lambda files: None)
+    r = x.export_regions(folder=str(tmp_path / "sfx"), cut_ends=["radio_*"])
+    by = {f["file"]: f for f in r["files"]}
+    assert not by["radio_off.wav"].get("tail_cut_off") and "end_faded_db_below_peak" in by["radio_off.wav"]
+    assert by["hum.wav"]["tail_cut_off"] and any("hum" in p and "cut_ends" in p for p in r["problems"])
+    assert not any("radio_off" in p for p in r["problems"])
+    off, _ = sf.read(str(tmp_path / "sfx" / "radio_off.wav"))
+    assert abs(off[-1]) < 1e-3                                              # still faded
+
+
 def test_peak_mono_and_dc():
     stereo = np.stack([np.full(1000, 0.1), np.full(1000, 0.3)], axis=1) + np.sin(np.arange(1000) / 5)[:, None] * 0.2
     mono = x.to_channels(stereo, "mono")
@@ -149,3 +181,102 @@ def test_regions_that_would_share_a_file_are_refused(tmp_path, monkeypatch):
     monkeypatch.setattr(x, "call", lambda cmd, **kw: {"regions": regions})
     with pytest.raises(ValueError, match="same file"):
         x.export_regions(folder=str(tmp_path))
+
+
+def test_a_boom_that_is_only_a_low_sine_is_named_and_a_layered_one_is_not():
+    t = np.arange(int(1.0 * FS)) / FS
+    freq = 45 + 35 * np.exp(-t / 0.05)                     # a sine falling 80 Hz into 45 Hz
+    sine_boom = np.sin(2 * np.pi * np.cumsum(freq) / FS) * np.exp(-t / 0.3)
+    assert x.low_end(sine_boom[:, None], FS)["pitched_sub"]
+    rng = np.random.default_rng(3)
+    from scipy import signal
+    thud = signal.sosfilt(signal.butter(4, 220, "low", fs=FS, output="sos"), rng.standard_normal(len(t))) * np.exp(-t / 0.2)
+    crack = signal.sosfilt(signal.butter(2, 1500, "high", fs=FS, output="sos"), rng.standard_normal(len(t))) * np.exp(-t / 0.004)
+    layered = sine_boom + 8 * thud / np.abs(thud).max() * 0.5 + crack * 0.5
+    weight = x.low_end(layered, FS)
+    assert not weight["pitched_sub"] and weight["body_pct"] >= 5
+
+
+def test_the_meter_reads_a_full_scale_1khz_sine_at_minus_3_lufs():
+    t = np.arange(FS) / FS
+    assert abs(x.loudest_300ms_lu(np.sin(2 * np.pi * 1000 * t), FS) + 3.01) < 0.1
+    assert x.loudest_300ms_lu(np.zeros(FS), FS) is None
+    assert x.loudest_300ms_lu(np.zeros((0, 2)), FS) is None          # an empty file from a failed render
+
+
+def test_a_sharp_hit_is_brought_to_its_loudness_with_its_peak_held():
+    # a click on a quiet body: louder than the peak allows, so the limiter has to work
+    t = np.arange(int(0.5 * FS)) / FS
+    sound = 0.2 * np.sin(2 * np.pi * 180 * t) * np.exp(-t / 0.25)
+    sound[100:110] += 0.9
+    out, done = x.level_to(sound, FS, -10.0, -1.0)
+    assert abs(done["loudest_300ms_lu"] + 10.0) < 0.1 and "short_of_target_lu" not in done
+    assert np.abs(out).max() <= 10 ** (-1 / 20) + 1e-9
+    assert done["limited_db"] > 3
+    _, done = x.level_to(sound, FS, -30.0, -1.0)
+    assert done["limited_db"] == 0 and abs(done["loudest_300ms_lu"] + 30) < 0.1
+    _, done = x.level_to(hit(0.3, 0)[:, 0], FS, -6.0, -1.0)      # a 40 ms blip can't be that loud
+    assert done["short_of_target_lu"] > 3 and done["limited_db"] <= x.HEAVY_LIMIT_DB + 0.1   # not crushed trying
+    click = np.zeros(FS // 2)
+    click[:30] = 0.5
+    out, done = x.level_to(click, FS, -14.5, -1.0)                  # Fable's 30-sample click: was 27.5 dB of limiting
+    assert done["limited_db"] <= x.HEAVY_LIMIT_DB + 0.1 and done["short_of_target_lu"] > 5
+    assert np.abs(out).max() <= 10 ** (-1 / 20) + 1e-9
+
+
+def test_a_loudness_target_goes_to_the_exact_name_then_the_longest_pattern():
+    targets = {"bolt_*": -14.5, "bolt_01": -12, "hit_*": -15, "hit_heavy*": -11}
+    assert x._target_for("bolt_01", targets) == -12 and x._target_for("bolt_02", targets) == -14.5
+    assert x._target_for("hit_heavy_2", targets) == -11 and x._target_for("hit_1", targets) == -15
+    assert x._target_for("boom", targets) is None and x._target_for("boom", -10) == -10
+    assert x._unmatched(["bolt_01", "hit_1"], {"bolts_*": -14, "hit_*": -15}) == ["bolts_*"]
+
+
+def test_export_regions_levels_by_loudness_and_fades_a_cut_tail(tmp_path, monkeypatch):
+    renders = tmp_path / "renders"
+    renders.mkdir()
+    total = np.zeros((int(3 * FS), 1))
+    total[: len(hit(0.3, 0))] += hit(0.3, 0)
+    total[FS: FS + int(0.6 * FS), 0] += 0.97 * np.sin(np.arange(int(0.6 * FS)) / 7) + 0.03   # cut off at 1.5 s
+    sf.write(str(renders / "r.wav"), total, FS, subtype="FLOAT")
+    regions = [{"name": "bolt_1", "start": {"seconds": 0.0}, "end": {"seconds": 0.5}},
+               {"name": "hum", "start": {"seconds": 1.0}, "end": {"seconds": 1.5}}]
+    monkeypatch.setattr(x, "call", lambda cmd, **kw: {"get_project_overview": {"regions": regions}, "project_paths": {},
+                                                      "render_audio": {"files": [str(renders / "r.wav")]}}[cmd])
+    monkeypatch.setattr(x.export_tools, "_check_renders", lambda files: None)
+    r = x.export_regions(folder=str(tmp_path / "sfx"), loudness_lu={"bolt_*": -18.0, "bolts_*": -18.0})
+    assert r["loudness_unmatched"] == ["bolts_*"]                            # a typo is named
+    assert any("no loudness target for hum" in p for p in r["problems"])     # and the one it left out
+    by = {f["file"]: f for f in r["files"]}
+    bolt, _ = sf.read(str(tmp_path / "sfx" / "bolt_1.wav"))
+    assert abs(x.loudest_300ms_lu(bolt, FS) + 18.0) < 0.1 and abs(by["bolt_1.wav"]["loudest_300ms_lu"] + 18) < 0.1
+    hum, _ = sf.read(str(tmp_path / "sfx" / "hum.wav"))
+    assert by["hum.wav"]["tail_cut_off"] and abs(hum[-1]) < 1e-3          # faded, not cut dead
+    assert abs(by["hum.wav"]["peak_dbfs"] + 1.0) < 0.05 and "loudest_300ms_lu" in by["hum.wav"]
+    kept = x.export_regions(folder=str(tmp_path / "kept"), peak_db=None)     # a low hum with DC, level kept
+    assert all(f["peak_dbfs"] <= -1.0 for f in kept["files"])
+
+
+def test_a_kept_level_is_still_held_under_the_ceiling():
+    low = np.sin(2 * np.pi * 40 * np.arange(FS) / FS) * 0.98 + 0.05
+    out = x.remove_dc(low[:, None], FS)
+    assert np.abs(out).max() > 10 ** (-1 / 20)        # what Fable met: DC removal lifted the peak
+
+
+def test_analyze_sample_measures_a_folder_in_one_call(tmp_path):
+    from creaper import sample_tools
+    for n, g in (("a.wav", 0.5), ("b.wav", 0.1)):
+        sf.write(str(tmp_path / n), hit(0.4, 0)[:, 0] * g, FS)
+    (tmp_path / "notes.txt").write_text("x")
+    r = sample_tools.analyze_sample(str(tmp_path))
+    by = {f["file"]: f for f in r["files"]}
+    assert r["measured"] == 2 and set(by) == {"a.wav", "b.wav"}
+    assert abs(by["a.wav"]["loudest_300ms_lu"] - by["b.wav"]["loudest_300ms_lu"] - 20 * np.log10(5)) < 0.05
+
+
+def test_a_hits_shape_is_its_brightness_attack_and_decay():
+    t = np.arange(int(0.6 * FS)) / FS
+    ramp = np.minimum(1, t / 0.01)                                       # 10 ms attack
+    tone = np.sin(2 * np.pi * 1000 * t) * ramp * 10 ** (-20 / 20 * np.maximum(0, t - 0.01) / 0.2)   # -20 dB 200 ms after
+    got = x.hit_shape(tone[:, None], FS)
+    assert 900 < got["brightness_hz"] < 1100 and 5 <= got["attack_ms"] <= 10 and 190 <= got["decay_ms"] <= 215

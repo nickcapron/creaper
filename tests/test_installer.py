@@ -68,6 +68,14 @@ def test_install_bridge_keeps_a_startup_script_in_another_encoding(tmp_path):
     assert data.startswith(original) and b"creaper autostart" in data
 
 
+def test_install_bridge_puts_the_noise_hit_where_reaper_finds_jsfx(tmp_path):
+    from creaper import cli
+    cli.install_bridge(tmp_path, autostart=False)
+    jsfx = tmp_path / "Effects" / "creaper" / "noise_hit.jsfx"
+    assert jsfx.read_text(encoding="utf-8").startswith("desc:Noise Hit (creaper)")
+    assert not (tmp_path / "Scripts" / "creaper" / "creaper_noise_hit.jsfx").exists()
+
+
 def test_dry_run_changes_nothing(tmp_path, capsys):
     (tmp_path / "Scripts").mkdir()
     assert installer.run_setup(tmp_path, dry_run=True, desktop=False, code=False) == 0

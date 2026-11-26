@@ -200,3 +200,45 @@ def test_notes_say_a_fix_is_for_its_sound_not_a_default(tmp_path, monkeypatch):
     read = server.find_notes()["how_to_read"]
     assert "never as defaults for a song in another style" in read
     assert "never \"by default\"" in server.save_note.__doc__
+
+
+def test_earlier_points_a_write_clears_are_named(monkeypatch):
+    """Fable, 2026-11-24: level nudges written in one call across two regions wiped the shell
+    swells between them without a word."""
+    from creaper import server
+    from creaper.server import AutomationPoint
+    answer = {"points_written": 4, "points_replaced": 7,
+              "earlier_points_removed": {"count": 3, "from": {"bar": 5, "beat": 1.0}, "to": {"bar": 6, "beat": 3.5}}}
+    monkeypatch.setattr(server, "call", lambda cmd, **kw: answer if cmd == "write_automation" else {"volume_db": 0.0})
+    pts = [AutomationPoint(bar=b, value=v) for b, v in ((1, -2), (3, -2), (9, -1), (11, -1))]
+    out = server.write_automation(track="Layers", target="volume", points=pts)
+    assert "cleared 3 earlier point(s) between bar 5 beat 1 and bar 6 beat 3.5" in out["cleared"]
+    answer.pop("earlier_points_removed")
+    assert "cleared" not in server.write_automation(track="Layers", target="volume", points=pts)
+
+
+def test_a_set_of_regions_goes_in_one_call(monkeypatch):
+    from creaper import server
+    from creaper.server import MarkerSpec
+    sent = []
+    monkeypatch.setattr(server, "call", lambda cmd, **kw: sent.append(kw) or {"name": kw["name"]})
+    assert server.add_marker(name="Intro", bar=1, end_bar=9) == {"name": "Intro"}
+    out = server.add_marker(markers=[MarkerSpec(name=f"hit_{k}", bar=2 * k + 1, end_bar=2 * k + 2) for k in range(3)])
+    assert out["added"] == 3 and [m["name"] for m in sent[1:]] == ["hit_0", "hit_1", "hit_2"]
+    assert sent[2]["start_bar"] == 3 and sent[2]["end_bar"] == 4
+    import pytest
+    with pytest.raises(ValueError):
+        server.add_marker(name="x")
+    with pytest.raises(ValueError):
+        server.add_marker(color="#FF0000")             # a colour with no marker isn't dropped silently
+    with pytest.raises(Exception):
+        MarkerSpec(name="a", bar=1, color="red")
+    from creaper.bridge import BridgeError
+
+    def third_fails(cmd, **kw):
+        if kw["name"] == "c":
+            raise BridgeError("no")
+        return {"name": kw["name"]}
+    monkeypatch.setattr(server, "call", third_fails)
+    out = server.add_marker(markers=[MarkerSpec(name=n, bar=i + 1) for i, n in enumerate("abcd")])
+    assert out["added"] == 2 and out["not_added"] == ["c", "d"] and out["failed"]["name"] == "c"

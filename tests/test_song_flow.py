@@ -9,7 +9,8 @@ from creaper import ear_tools, mix_tools, song_tools, songmap
 
 
 def test_the_checklist_opens_the_tab_before_the_plan():
-    text = server.INSTRUCTIONS
+    from creaper import jobs
+    text = jobs.text("song")
     assert text.index("new_project_tab") < text.index("start_song(brief")
     sounds = text.index("finish_stage(\"sounds\")")
     assert text.index("Drums, Bass, Chords") < sounds < text.index("build_song(genre, key)")

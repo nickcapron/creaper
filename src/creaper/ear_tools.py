@@ -366,7 +366,10 @@ def show_spectrogram(
         "white_lines": [{"section": r["name"], "bar": r["start"]["bar"],
                          "at_fraction": round((r["start"]["seconds"] - t0) / (t1 - t0), 3)} for r in sections],
         "rows": "bottom 30 Hz, lines at 100 Hz (lower), 1 kHz (middle), 10 kHz (upper), top 16 kHz",
+        "time_detail_ms": round(1000 * perception.spectrogram_window(len(audio), fs) / fs, 1),
     }
+    legend["time_detail_note"] = (f"events shorter than about {legend['time_detail_ms']:g} ms smear together: a shorter "
+                                  "stretch (start_bar/end_bar) shows finer time")
     return [legend, Image(data=png, format="png")]
 
 

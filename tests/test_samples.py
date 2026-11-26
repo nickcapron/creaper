@@ -523,7 +523,11 @@ def test_kit_levels_balance_the_lanes_and_trim_the_kit(tmp_path):
     assert against["cowbell"] == pytest.approx(-8, abs=0.1)        # named in the targets (perc family)
     peaks = {"kick": sample_tools.hit_level_db(str(kick))[1], "closed hat": sample_tools.hit_level_db(str(hat))[1],
              "crash": sample_tools.hit_level_db(str(crash))[1], "cowbell": sample_tools.hit_level_db(str(cowbell))[1]}
-    assert max(peaks[lane] + v["set_db"] for lane, v in levels.items()) == pytest.approx(sample_tools.KIT_PEAK_DB, abs=0.01)
+    # the quiet hat needs more than the sampler's +6, so the kit comes down by the rest and stays balanced
+    lowered = levels["kick"].get("kit_lowered_db", 0.0)
+    assert lowered > 0 and not any(v.get("capped") for v in levels.values())
+    assert max(peaks[lane] + v["set_db"] for lane, v in levels.items()) == pytest.approx(sample_tools.KIT_PEAK_DB - lowered,
+                                                                                        abs=0.01)
     # A clicky sample with a quiet body (a sharp peak, little RMS) is not boosted past the kick's peak by more
     # than PEAK_OVER_KICK_DB, so the trim doesn't drag the whole kit down (a rig kit lost 22 dB that way).
     clicky = tmp_path / "click snare.wav"
@@ -544,11 +548,13 @@ def test_kit_levels_balance_the_lanes_and_trim_the_kit(tmp_path):
         [{"lane": "kick", "layer": False, "gain_db": 0.0}, {"lane": "kick", "layer": True, "gain_db": -3.0},
          {"lane": "closed hat", "layer": False, "gain_db": 0.0}])
     assert sample_tools.hit_level_db(str(kick))[1] - 3 + layered["kick"]["set_db"] == pytest.approx(sample_tools.KIT_PEAK_DB, abs=0.01)
-    # The sampler's Volume stops at +12 dB: a lane that would need more is capped and says so.
-    faint = tmp_path / "faint hat.wav"
-    sf.write(str(faint), _hat() * 0.002, FS44)
+    # The sampler's Volume stops at +6 dB (measured 2026-11-25). A kit with one lane too quiet comes down
+    # to keep the balance (above); a whole kit so quiet that even 18 dB down won't do is capped and says so.
+    faint, faint_kick = tmp_path / "faint hat.wav", tmp_path / "faint kick.wav"
+    sf.write(str(faint), _hat() * 0.0005, FS44)
+    sf.write(str(faint_kick), _kick() * 0.01, FS44)
     capped = sample_tools.kit_levels(
-        [{"note": 36, "path": str(kick)}, {"note": 42, "path": str(faint)}],
+        [{"note": 36, "path": str(faint_kick)}, {"note": 42, "path": str(faint)}],
         [{"lane": "kick", "layer": False, "gain_db": 0.0}, {"lane": "closed hat", "layer": False, "gain_db": 0.0}])
     assert capped["closed hat"]["set_db"] == sample_tools.RS5K_VOLUME_MAX_DB and capped["closed hat"]["capped"]
     # A silent file (or one whose first seconds are) is moved with the kit, not left at 0 dB.
@@ -625,6 +631,41 @@ def test_a_kit_built_again_replaces_the_lanes_it_names(tmp_path, monkeypatch):
     assert out["replaced"] == ["snare - Bike Lock Click", "snare layer - Clap", "Snare - 8-Bit Snare"]
     order = [cmd for cmd, _ in calls]
     assert order.index("remove_fx") < order.index("build_sampler_kit")
+
+
+def test_a_second_build_keeps_clear_of_the_lanes_already_there(tmp_path, monkeypatch):
+    """A game sound job, 2026-11-25: a second call's own lane went on C4, where the first call's own
+    lane already was, and a kit of sound-effect hits was told each time to add a crash."""
+    import soundfile as sf
+    from creaper import server  # noqa: F401
+    from creaper import sample_tools
+    hit = tmp_path / "hit.wav"
+    sf.write(str(hit), _hat(), FS44)
+    keys = {1: 60, 2: 61, 3: 36, 4: 49}
+    there = [{"index": 1, "name": "noise - White"}, {"index": 2, "name": "bolt - Crack"}]
+    sent = {}
+
+    def fake_call(cmd, **kw):
+        if cmd == "get_project_overview":
+            return {"tracks": [{"name": "SFX"}]}
+        if cmd == "get_track_details":
+            return {"fx": there}
+        if cmd == "get_fx_parameters":
+            return {"parameters": [{"name": "Note range start", "value": round(keys[kw["fx"]] / 127, 4)}]}
+        if cmd == "build_sampler_kit":
+            sent["pads"] = kw["pads"]
+            return {"track": {"name": "SFX"}, "pads": [{"fx": 9, "note": p["note"]} for p in kw["pads"]]}
+        return {}
+    monkeypatch.setattr(sample_tools, "call", fake_call)
+    monkeypatch.setattr(sample_tools, "_kit_crash", lambda s: (_ for _ in ()).throw(AssertionError("no crash wanted")))
+    out = sample_tools.build_drum_kit(track="SFX", samples={"thud": str(hit), "bolt": str(hit)}, trim_silence=False)
+    notes = {p["name"].split(" - ")[0]: p["note"] for p in sent["pads"]}
+    assert notes == {"thud": 62, "bolt": 61}            # around noise's 60; bolt rebuilt on its own key
+    assert "crash" not in out["kit"] and not any("crash" in w for w in out.get("warnings", []))
+    # a drum kit that has its crash already isn't given another
+    there[:] = [{"index": 3, "name": "kick - 707 Kick"}, {"index": 4, "name": "crash - 707 Crash"}]
+    out = sample_tools.build_drum_kit(track="SFX", samples={"snare": str(hit)}, trim_silence=False)
+    assert "crash" not in out["kit"] and not any("crash lane" in w for w in out.get("warnings", []))
 
 
 def test_a_sample_named_for_the_drum_comes_before_one_that_only_sounds_like_it():

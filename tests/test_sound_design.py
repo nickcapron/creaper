@@ -84,3 +84,11 @@ def test_what_the_synth_cannot_do_is_said():
     assert any("one modulation effect" in x for x in made["left_out"]) and any("LFO1" in x for x in made["left_out"])
     five = {f"lfo{n}": {"shape": "sine", "hz": 1, "to": "pan", "depth": 0.5} for n in (1, 2)}
     assert mk.from_design(five)["left_out"] == []
+
+
+def test_battle_sounds_are_found_from_the_words_for_them():
+    assert sd.find("boom")[0] == sd.find("artillery")[0] == sd.find("impact")[0] == "explosion"
+    assert sd.find_technique("battle sounds")[0] == "battle sounds"
+    rules = sd.TECHNIQUES["battle sounds"]
+    assert "layers" in rules and "variations" in rules and "40 Hz" in rules
+    assert "battle sounds" in sd.TECHNIQUES["game sounds"]

@@ -225,6 +225,16 @@ def _png(rgb: np.ndarray) -> bytes:
 GRID_HZ = (100, 1000, 10000)
 
 
+def spectrogram_window(samples: int, fs: int, width: int = 1200) -> int:
+    """The analysis window for a render this long: about 8 columns' worth of time, between
+    512 samples (12 ms at 44.1 kHz, so a 10-50 ms crack or click shows as its own event)
+    and 4096 (93 ms, fine low-end detail across a song). A game sound job (2026-11-25) couldn't
+    see events under 50 ms in a sound effect with the fixed 4096."""
+    top = 4096 if fs > 30000 else 2048
+    want = 8 * samples / width
+    return int(min(top, max(512, 2 ** math.ceil(math.log2(max(want, 1))))))
+
+
 def spectrogram_png(audio: np.ndarray, fs: int, lines: list[float] = (), width: int = 1200, height: int = 360,
                     min_hz: float = 30.0, max_hz: float = 16000.0, floor_db: float = -80.0) -> bytes:
     """The sound as a picture: time left to right, frequency bottom (30 Hz) to top
@@ -234,7 +244,7 @@ def spectrogram_png(audio: np.ndarray, fs: int, lines: list[float] = (), width: 
     x = np.asarray(audio, dtype=float)
     if x.ndim > 1:
         x = x.mean(axis=1)
-    nper = 4096 if fs > 30000 else 2048
+    nper = spectrogram_window(len(x), fs, width)
     if len(x) < nper:  # a very short render: scipy refused a window longer than the sound
         x = np.pad(x, (0, nper - len(x)))
     hop = max(1, len(x) // width) if len(x) // width < nper else nper // 2

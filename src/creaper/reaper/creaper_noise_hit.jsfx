@@ -1,0 +1,148 @@
+desc:Noise Hit (creaper)
+//tags: instrument synthesis generator noise
+//author: creaper
+// One burst of noise per MIDI note, for the cracks, thuds, hiss, bodies and fireballs of
+// sound effects. REAPER has no noise instrument a note can play: its noise generators run
+// all the time, and a sampler playing frozen noise stops at a 10 ms decay. Times are in
+// milliseconds and the decay is the time to fall 20 dB, as creaper's blueprints mean it.
+// Note-offs are ignored: each hit plays its envelope out. With a seed, the same note gives
+// the same noise every time (exports render the same); another note gives other noise, and
+// with key follow, moves the filters too, so variations are a semitone apart.
+
+slider1:attack_ms=0.5<0,500,0.1>Attack (ms)
+slider2:hold_ms=0<0,5000,1>Hold (ms at full level before the decay)
+slider3:decay_ms=150<1,10000,1>Decay (ms to fall 20 dB)
+slider4:color=0<0,1,1{White,Pink}>Color
+slider5:hp_hz=20<20,20000,1>High-pass (Hz)
+slider6:lp_hz=20000<20,20000,1>Low-pass (Hz)
+slider7:lp_end_hz=0<0,20000,1>Low-pass sweeps to (Hz, 0 = no sweep)
+slider8:sweep_ms=100<1,10000,1>Sweep time (ms)
+slider9:resonance=0<0,1,0.01>Low-pass resonance
+slider10:slope=1<0,1,1{12 dB/oct,24 dB/oct}>Filter slope
+slider11:key_follow=0<0,1,0.01>Key follow (1 = the filters move an octave per octave from C4)
+slider12:vel_amount=1<0,1,0.01>Velocity (0 = every hit full, 1 = half velocity 12 dB down)
+slider13:seed=0<0,1000,1>Seed (0 = new noise every hit)
+slider14:width=0<0,1,0.01>Stereo width (0 = mono)
+slider15:level_db=-6<-60,12,0.1>Level (dB)
+
+@init
+NV = 16;        // voices
+VS = 64;        // memory per voice
+EVQ = 2048;     // queued note-ons this block: offset, note, velocity
+M = 2147483647;
+// per-voice fields
+A_ON = 0; A_T = 1; A_ENV = 2; A_DEC = 3; A_GAIN = 4; A_KEY = 5; A_S1 = 6; A_S2 = 7;
+A_PK = 8;       // pink states: 3 per channel (8..13)
+A_F = 16;       // filter states: per channel, HP 2 stages x 2, LP 2 stages x 2 (16..31)
+
+function rnd(v, slot) local(s) (
+  s = v[slot] * 16807;
+  s -= floor(s / M) * M;
+  v[slot] = s;
+  s / M * 2 - 1;
+);
+
+function pink(v, base, w) local(b0, b1, b2) (
+  b0 = v[base] = 0.99765 * v[base] + w * 0.0990460;
+  b1 = v[base + 1] = 0.96300 * v[base + 1] + w * 0.2965164;
+  b2 = v[base + 2] = 0.57000 * v[base + 2] + w * 1.0526913;
+  (b0 + b1 + b2 + w * 0.1848) * 0.22;
+);
+
+// One Cytomic (TPT) state-variable stage; returns the low pass, sets svf_high.
+function svf(v, base, x, g, k) local(a1, a2, a3, v1, v2, v3) (
+  a1 = 1 / (1 + g * (g + k)); a2 = g * a1; a3 = g * a2;
+  v3 = x - v[base + 1];
+  v1 = a1 * v[base] + a2 * v3;
+  v2 = v[base + 1] + a2 * v[base] + a3 * v3;
+  v[base] = 2 * v1 - v[base];
+  v[base + 1] = 2 * v2 - v[base + 1];
+  svf_high = x - k * v1 - v2;
+  v2;
+);
+
+function start(note, vel) local(i, v, best, oldest, j) (
+  best = -1; oldest = -1; i = 0;
+  loop(NV,
+    v = i * VS;
+    best < 0 && !v[A_ON] ? best = i;
+    v[A_T] > oldest ? (oldest = v[A_T]; j = i);
+    i += 1;
+  );
+  best < 0 ? best = j;
+  v = best * VS;
+  memset(v, 0, VS);
+  v[A_ON] = 1;
+  v[A_DEC] = 1;
+  v[A_KEY] = 2 ^ ((note - 60) / 12 * key_follow);
+  v[A_GAIN] = (vel / 127) ^ (2 * vel_amount);
+  seed > 0 ? v[A_S1] = (seed * 7919 + note * 104729) % 2147483646 + 1 : v[A_S1] = floor(rand(2147483645)) + 1;
+  v[A_S2] = v[A_S1] * 48271;
+  v[A_S2] -= floor(v[A_S2] / M) * M;   // EEL2's % is a 32-bit integer one: the product won't fit
+  v[A_S2] < 1 ? v[A_S2] = 1;
+  // warm the generators up so a seed's first samples aren't alike
+  loop(8, rnd(v, A_S1); rnd(v, A_S2));
+);
+
+@slider
+level = 10 ^ (level_db / 20);
+
+@block
+evn = 0; evi = 0; spos = 0;
+while (midirecv(ofs, m1, m2, m3)) (
+  (m1 & 0xF0) == 0x90 && m3 > 0 && evn < 300 ? (
+    EVQ[evn * 3] = ofs; EVQ[evn * 3 + 1] = m2; EVQ[evn * 3 + 2] = m3; evn += 1;
+  );
+  midisend(ofs, m1, m2, m3);
+);
+att = max(1, attack_ms * srate / 1000);
+hold = hold_ms * srate / 1000;
+mult = 0.1 ^ (1 / max(1, decay_ms * srate / 1000));
+sweep = max(1, sweep_ms * srate / 1000);
+nyq = 0.45 * srate;
+kq = 1.41421356 * (1 - 0.96 * resonance);
+
+@sample
+while (evi < evn && EVQ[evi * 3] <= spos) (
+  start(EVQ[evi * 3 + 1], EVQ[evi * 3 + 2]);
+  evi += 1;
+);
+spos += 1;
+outl = outr = 0;
+i = 0;
+loop(NV,
+  v = i * VS;
+  v[A_ON] ? (
+    t = v[A_T];
+    t < att ? env = t / att : t < att + hold ? env = 1 : (v[A_DEC] *= mult; env = v[A_DEC]);
+    v[A_T] = t + 1;
+    wl = rnd(v, A_S1);
+    wr = width > 0 ? rnd(v, A_S2) : wl;
+    color ? (wl = pink(v, A_PK, wl); wr = width > 0 ? pink(v, A_PK + 3, wr) : wl);
+    key = v[A_KEY];
+    lp = lp_hz;
+    lp_end_hz > 0 ? lp = lp_hz * (lp_end_hz / lp_hz) ^ min(1, t / sweep);
+    glp = tan($pi * min(nyq, max(10, lp * key)) / srate);
+    ghp = tan($pi * min(nyq, max(10, hp_hz * key)) / srate);
+    ch = 0;
+    loop(width > 0 ? 2 : 1,
+      x = ch ? wr : wl;
+      f = v + A_F + ch * 8;
+      hp_hz > 20 ? (
+        svf(f, 0, x, ghp, 1.41421356); x = svf_high;
+        slope ? (svf(f, 2, x, ghp, 1.41421356); x = svf_high);
+      );
+      lp_hz < 20000 || lp_end_hz > 0 ? (
+        x = svf(f, 4, x, glp, kq);
+        slope ? x = svf(f, 6, x, glp, kq);
+      );
+      ch ? outr += x * env * v[A_GAIN] : outl += x * env * v[A_GAIN];
+      ch += 1;
+    );
+    t > att + hold && env < 0.0001 ? v[A_ON] = 0;
+  );
+  i += 1;
+);
+outr = width > 0 ? outl * (1 - width) + outr * width : outl;
+spl0 += outl * level;
+spl1 += outr * level;

@@ -215,13 +215,58 @@ def find_samples(
 
 
 @tool(annotations=READ_ONLY)
-def analyze_sample(path: Annotated[str, Field(description="Full path of an audio file")]) -> dict:
+def analyze_sample(path: Annotated[str, Field(description=(
+        "Full path of an audio file, or of a folder to measure every audio file in it at once"))]) -> dict:
     """Listens to one sample: loop or one-shot, what drum it sounds like or what pitch it
-    plays, a loop's tempo and length in bars and its key, and whether it starts late."""
+    plays, a loop's tempo and length in bars and its key, and whether it starts late.
+    Levels: loudest_300ms_lu is how games level a one-shot (its loudest 300 ms, K-weighted,
+    LUFS: export_regions' loudness_lu sets it); level_db is only the unweighted RMS of the
+    300 ms after the onset, for choosing drum samples, and reads a swelling sound far low.
+    A folder (exported sound effects): each file's loudest_300ms_lu, peak, length, low end,
+    brightness, attack and decay (ms to fall 20 dB) in one call, without the listening."""
+    if Path(path).is_dir():
+        return _measure_folder(Path(path))
     path = _check_audio(path)
     result = samplelib.analyze(path)
     library.remember(path, result)
-    return {"path": path, **result}
+    out = {"path": path, **result}
+    from . import sfx_tools
+    try:
+        audio, fs = sf.read(path, dtype="float64", always_2d=True)
+        out["loudest_300ms_lu"] = sfx_tools.loudest_300ms_lu(audio, fs)
+    except RuntimeError:
+        pass
+    return out
+
+
+MEASURE_LIMIT = 500
+
+
+def _measure_folder(folder: Path) -> dict:
+    from . import sfx_tools   # here: importing it at the top would register its tools early
+    files = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in samplelib.AUDIO_EXTENSIONS)
+    if not files:
+        raise ValueError(f"no audio files in {folder}")
+    rows, unread = [], []
+    for p in files[:MEASURE_LIMIT]:
+        try:
+            audio, fs = sf.read(str(p), dtype="float64", always_2d=True)
+        except RuntimeError:
+            unread.append(p.name)
+            continue
+        peak = float(np.abs(audio).max()) if audio.size else 0.0
+        weight = sfx_tools.low_end(audio, fs) if audio.size else {}
+        rows.append({"file": p.name, "loudest_300ms_lu": sfx_tools.loudest_300ms_lu(audio, fs),
+                     "peak_dbfs": round(20 * math.log10(peak), 2) if peak > 0 else None,
+                     "length_s": round(len(audio) / fs, 3), "channels": audio.shape[1],
+                     "sub_pct": weight.get("sub_pct"), "body_pct": weight.get("body_pct"),
+                     **(sfx_tools.hit_shape(audio, fs) if audio.size else {})})
+    out: dict = {"folder": str(folder), "measured": len(rows), "files": rows}
+    if len(files) > MEASURE_LIMIT:
+        out["not_measured"] = f"{len(files) - MEASURE_LIMIT} more files: measure a smaller folder"
+    if unread:
+        out["unreadable"] = unread
+    return out
 
 
 @tool()
@@ -362,15 +407,16 @@ def _best_in_library(role: str, key, where=None) -> dict | None:
     return best
 
 
-def fill_kit_gaps(samples: dict, layers: dict[str, list[Layer]]) -> list[str]:
+def fill_kit_gaps(samples: dict, layers: dict[str, list[Layer]], crash: bool = True) -> list[str]:
     """Fills in what the grooves will need and the kit as given lacks, from the library:
     a crash lane (genre grooves and add_transitions put crashes on GM 49, and a kit
     without one plays nothing there), and a punch layer under a kick with no attack. Two
     songs in a row shipped with both gaps after being warned about them. Changes samples
-    and layers in place; returns what it did."""
+    and layers in place; returns what it did. crash=False: the track has a crash lane
+    already, or no groove will play the kit (kit_needs_crash)."""
     done = []
     lanes = {k.strip().lower(): k for k in samples}
-    if "crash" not in lanes:
+    if crash and "crash" not in lanes:
         crash = _kit_crash(samples)
         if crash:
             samples["crash"] = crash["path"]
@@ -400,8 +446,10 @@ KIT_PEAK_DB = -6.0           # the loudest lane's full-velocity hit, after balan
 LANE_TRIM_LIMIT_DB = 18.0    # no lane moves further than this from its file's own level
 PEAK_OVER_KICK_DB = 6.0      # no lane's peak ends further over the kick's than this (a clicky sample with a quiet
 #                              body would otherwise be boosted to the top and the trim drag the whole kit 20 dB down)
+KIT_LOWER_LIMIT_DB = 18.0    # the most a kit comes down so a quiet lane can still reach its balance
 OTHER_LANE_DB = -6.0         # a lane the targets don't name (a hit named after its sample)
-RS5K_VOLUME_MAX_DB = 12.0    # ReaSamplOmatic5000's Volume stops here
+RS5K_VOLUME_MAX_DB = 6.0     # ReaSamplOmatic5000's Volume stops here (measured 2026-11-25: +6.0 at the top;
+#                              this said 12, so a lane asked for +7 to +12 came out short without a word)
 INSTRUMENT_PEAK_DB = -10.0   # a sampled instrument's loudest full-velocity note, after the build (a few dB under a
 #                              kit's KIT_PEAK_DB: melodic parts play chords). A Synclavier banjo built as the file
 #                              came sat 12 dB over the band until the model pulled it down by hand.
@@ -551,23 +599,55 @@ def kit_levels(pads: list[dict], setup: list[dict]) -> dict[str, dict]:
         out[lane] = {"against_kick_db": against, "target_db": target, "set_db": offset,
                      "peak_db": max(peak, layer_peaks.get(lane, -200.0)) + offset}
     trim = KIT_PEAK_DB - max(v["peak_db"] for v in out.values())
+    # A lane the sampler can't raise far enough (its Volume stops at +6) brings the whole kit
+    # down with it, so the balance holds and the track's fader makes up the level.
+    over = max(v["set_db"] + trim for v in out.values()) - RS5K_VOLUME_MAX_DB
+    lowered = round(min(max(0.0, over), KIT_LOWER_LIMIT_DB), 1)
+    trim -= lowered
     for v in out.values():
         wanted = v["set_db"] + trim
         v["set_db"] = round(min(RS5K_VOLUME_MAX_DB, wanted), 1)
-        if wanted > RS5K_VOLUME_MAX_DB:
+        if wanted > RS5K_VOLUME_MAX_DB + 0.05:
             v["capped"] = True
+        if lowered:
+            v["kit_lowered_db"] = lowered
         v.pop("peak_db")
     return out
 
 
-def kit_warnings(samples: dict[str, str | list[str]], layers: dict[str, list[Layer]] | None) -> list[str]:
+def kit_needs_crash(lanes: set[str]) -> bool:
+    """A crash lane matters when the grooves will play the kit: it has a kick, snare or hat
+    and no crash yet (counting the lanes already on the track). A game sound-effect job
+    (2026-11-25) put noise and hit lanes on a sampler and was told to add a crash each time."""
+    lanes = {x.strip().lower() for x in lanes}
+    return "crash" not in lanes and bool(lanes & {"kick", "snare", "closed hat"})
+
+
+def kit_existing_lanes(track: str | int) -> dict[str, int]:
+    """The lanes an earlier build_drum_kit left on the track (samplers named '<lane> -
+    <sample>', layers left out) and the key each plays, from its Note range start."""
+    out: dict[str, int] = {}
+    for f in call("get_track_details", track=track).get("fx", []):
+        lane, sep, _ = str(f.get("name", "")).partition(" - ")
+        lane = lane.strip().lower()
+        if not sep or lane.endswith(" layer") or lane in out:
+            continue
+        rows = call("get_fx_parameters", track=track, fx=f["index"], search="Note range start", limit=3).get("parameters", [])
+        row = next((r for r in rows if str(r.get("name", "")).lower() == "note range start"), None)
+        if row is not None and row.get("value") is not None:
+            out[lane] = int(round(float(row["value"]) * 127))
+    return out
+
+
+def kit_warnings(samples: dict[str, str | list[str]], layers: dict[str, list[Layer]] | None,
+                 crash: bool = True) -> list[str]:
     """What a kit as given will do wrong when the grooves play it. From the 90s pop kit:
     no crash lane (the groove's and add_transitions' crashes on GM 49 played nothing), the
     snare's clap layer was the clap lane's own sample (pop puts both on 2 and 4: the clap
     doubled), and a kick with no attack to it that the limiter choked on."""
     out = []
     lanes = {k.strip().lower(): (v if isinstance(v, list) else [v]) for k, v in samples.items()}
-    if "crash" not in lanes:
+    if crash and "crash" not in lanes:
         out.append("no crash lane: genre grooves put a crash (GM 49) on the downbeat after each fill and "
                    "add_transitions on section starts, and here they'd play nothing. Add one: find_samples(role='crash') "
                    "then build_drum_kit on this track with samples={'crash': ...}")
@@ -816,8 +896,14 @@ def build_drum_kit(
         samples = chosen["samples"]
     samples = dict(samples)
     layers = {k: list(v) for k, v in (layers or {}).items()}
-    added = fill_kit_gaps(samples, layers) if fill_gaps else []
-    pads, used = [], set()
+    new_track = isinstance(track, str) and not any(t["name"] == track for t in call("get_project_overview").get("tracks", []))
+    # Lanes kept from an earlier build keep their keys, and this call's lanes go around them
+    # (a game sound job, 2026-11-25: a second call's own lane went on C4, where the first call's was).
+    existing = {} if new_track else kit_existing_lanes(track)
+    rebuilt = {k.strip().lower() for k in samples}
+    added = fill_kit_gaps(samples, layers, crash=kit_needs_crash(set(existing) | rebuilt)) if fill_gaps else []
+    pads, used = [], {n for lane, n in existing.items() if lane not in rebuilt}
+    held = {n for lane, n in existing.items() if lane in rebuilt}     # a rebuilt lane's own key, kept for it
     extra = 60
     setup: list[dict] = []  # per pad: velocity band and level, set once the samplers exist
     for lane, given in samples.items():
@@ -830,9 +916,9 @@ def build_drum_kit(
             try:
                 note = theory.drum_pitch(key)
             except ValueError:
-                note = None
+                note = existing.get(key)        # a lane of its own, rebuilt, keeps its key
         if note is None or note in used:
-            while extra in used:
+            while extra in used or extra in held:
                 extra += 1
             note = extra
         used.add(note)
@@ -862,7 +948,7 @@ def build_drum_kit(
     for cfg in setup:
         cfg["gain_db"] = round(cfg["gain_db"] + levels.get(cfg["lane"], {}).get("set_db", 0.0), 1)
     replaced: list[str] = []
-    if isinstance(track, str) and not any(t["name"] == track for t in call("get_project_overview").get("tracks", [])):
+    if new_track:
         call("create_track", name=track)
     else:
         replaced = _remove_lanes(track, {cfg["lane"] for cfg in setup})
@@ -888,8 +974,13 @@ def build_drum_kit(
         out["levels"] = {lane: f"{v['set_db']:+.1f} dB" + (
             f" (hits {v['against_kick_db']:+.0f} dB against the kick, target {v['target_db']:+.0f})"
             if v["against_kick_db"] is not None else " (unmeasured: moved with the kit)")
-            + (" at the sampler's +12 dB ceiling, so still under its target" if v.get("capped") else "")
+            + (f" at the sampler's +{RS5K_VOLUME_MAX_DB:g} dB ceiling, so still under its target" if v.get("capped") else "")
             for lane, v in levels.items()}
+        lowered = max((v.get("kit_lowered_db", 0.0) for v in levels.values()), default=0.0)
+        if lowered:
+            out["kit_lowered_db"] = lowered
+            out["fader_note"] = (f"a lane needed more than the sampler's +{RS5K_VOLUME_MAX_DB:g} dB, so the whole kit is "
+                                 f"{lowered:g} dB under -6 dBFS to keep the balance: raise the track's volume {lowered:g} dB")
         out["levels_note"] = ("each sampler's Volume set from its sample's measured hit level, the kit trimmed to peak "
                               "near -6 dBFS; the drum bus needs no EQ or gain to balance the lanes, so leave the "
                               "samplers alone unless measure_tracks' hit levels say otherwise")
@@ -903,7 +994,7 @@ def build_drum_kit(
         out["added"] = added
     if replaced:
         out["replaced"] = replaced
-    warnings = kit_warnings(samples, layers)
+    warnings = kit_warnings(samples, layers, crash=kit_needs_crash(set(existing) | {k.strip().lower() for k in samples}))
     if warnings:
         out["warnings"] = warnings
     if trim_silence:

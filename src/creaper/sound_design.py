@@ -161,9 +161,42 @@ TECHNIQUES: dict[str, str] = {
                    "thirds; one uneasy interval (a tritone or a semitone) in every loss; a low thud under anything "
                    "with weight (orders, construction, losses); a slow airy swell under the big moments; chimes "
                    "an octave lower and a longer, darker plate. Each sound's notes go in their own region named "
-                   "as its file; export_regions at the game's sample rate, in three calls by size: big events "
-                   "at peak_db -6, ordinary ones -9, the frequent ticks -14 (one peak for all makes a click as "
-                   "loud as a defeat).",
+                   "as its file; export_regions at the game's sample rate, once, with loudness_lu by name: big "
+                   "events louder, the frequent ticks quietest (one level for all makes a click as loud as a "
+                   "defeat). Weapons, impacts and explosions have rules of their own: 'battle sounds'.",
+    "battle sounds": "Weapons, impacts and explosions are never one patch: each is a stack of layers, each its "
+                     "own track, rendered together into the sound's region. One Prophet patch per sound was "
+                     "heard on a real game as 'too cheap and fake': its artillery was 96% a sine under 80 Hz "
+                     "with 2% body, its bolts had no body at all. The rebuild the player called great had, per "
+                     "sound: a crack (noise high-passed at 1-2.5 kHz, 1-7 ms decay, the bigger the blast the "
+                     "longer), a chest thump (a sine falling 220-115 Hz to 90-60 Hz in 20-30 ms, decay 50-180 "
+                     "ms), sub weight (a sine falling 100-60 Hz to 45-38 Hz over 50-140 ms, decay 0.1-0.45 s: "
+                     "keep it above about 40 Hz, below that speakers play nothing), a thud (noise, not a tone: "
+                     "low-passed at 170-260 Hz, steep, decay 0.08-0.4 s; this is what makes it an explosion "
+                     "rather than a synth), the fireball (noise through a low-pass falling from 5-6.5 kHz to "
+                     "160-300 Hz in 40-90 ms), saturation over the stack, then debris (dozens of 2-10 ms grains "
+                     "at 0.7-4.5 kHz falling back over 0.3-1.2 s, a few low clods), and the outdoors: one to three "
+                     "slap echoes off the hills at 0.2-1.2 s, each darker than the last, and a rolling tail. "
+                     "Measured shares, whole file: a big boom about 80% under 80 Hz and 15% at 80-300 Hz; the "
+                     "cannon 84% and 7%; a laser bolt 30-50% at 300 Hz-2 kHz with 28-36% body. A laser bolt is "
+                     "a zap (a tone falling from 2-3.5 kHz to 150-420 Hz in 25-45 ms) plus a crack and a small "
+                     "thump at 170 Hz into 70 Hz, so the shot has punch; each faction its own colour (clean, "
+                     "buzzy square, gritty). Where a shot lands gets its own sound: armour it goes through (a "
+                     "hard clang, metal ringing in inharmonic partials, spall), armour it glances off (a ping and "
+                     "a ricochet whine), infantry (a dull smack, no gore), ground (a thud and dirt), stone "
+                     "(a crack and chips), wood (a knock), water (a slap). Make 2-4 variations of each, regions "
+                     "named as the game expects (name, name_2 ...); the game picks one at random and never the last one. A blast heard "
+                     "far off is its own file: the highs gone, a soft crump, a longer roll. Level by the loudest "
+                     "300 ms, not by peak, in the export: export_regions(loudness_lu={'bolt_*': -14.5, 'hit_*': "
+                     "-15.5, 'cannon*': -11.5, 'boom*': -10.5, 'blast_big*': -9}), so impacts sit under the "
+                     "explosions; for a game with sounds already, take the numbers from analyze_sample on its "
+                     "folder instead (a game's meter can read booms 2-3 dB louder than the standard); every file reports its loudest_300ms_lu, and analyze_sample on the folder "
+                     "measures a whole set in one call. Balance the layers with track volume, not the master. The "
+                     "noise layers: creaper's Noise Hit (add_fx 'JS: creaper/noise_hit.jsfx'), one burst per note "
+                     "with its decay, filters and sweep in ms and Hz, and a seed so every export renders the same "
+                     "(other noise moves on every render: freeze_tracks it before measuring or levelling). Build from synth oscillators and "
+                     "noise or your own recordings: factory sample content (Arturia's included) is licensed for "
+                     "music made with it, usually not for shipping as a game's raw sound files.",
     "level": "When the amp is at its top and the patch is still quiet (sines, cross-modulation and digital "
              "waves often are), an EQ can lift it: two shelves that meet at the same frequency, both raised, "
              "are a gain stage. Then check a chord: it must still not clip.",
@@ -475,6 +508,23 @@ SOUNDS: dict[str, dict[str, Any]] = {
                       "amp_env": {"attack_ms": 1, "decay_ms": 180, "sustain": 0.0, "release_ms": 120}},
         "play": "Short notes C4-C6.", "check": {"pitch_glide": "above 1.5", "sounds_for_seconds": "0.1-0.4"},
         "if": {"it's a blip": "more pitch range or a longer decay", "it's a siren": "shorter decay"},
+    },
+    "explosion": {
+        "family": "fx", "aka": ["boom", "blast", "artillery", "impact", "thud"],
+        "what": "One layer of a stack: the thump and the noisy thud under a blast or an impact. The crack, the "
+                "fireball, debris and the echoes are other layers on other tracks (technique 'battle sounds'); "
+                "on its own this is the weight, not the sound.",
+        "blueprint": {"voices": "mono", "osc1": {"wave": "sine", "level": 0.7}, "noise": 0.8,
+                      "pitch_env": {"semitones": 24, "decay_ms": 60},
+                      "filter": {"type": "lp24", "cutoff_hz": 220, "resonance": 0.0, "env_octaves": 4.0},
+                      "filter_env": {"attack_ms": 0, "decay_ms": 60, "sustain": 0.0, "release_ms": 300},
+                      "amp_env": {"attack_ms": 1, "decay_ms": 400, "sustain": 0.0, "release_ms": 300}},
+        "play": "One short note around C1-G1 per hit (the thump lands at 40-100 Hz), with the other layers' "
+                "notes in the same region.",
+        "check": {"attack_ms": "under 5", "decay_s": "0.3-1.5",
+                  "export_regions": "not flagged pitched_sub (over 90% under 80 Hz with under 5% at 80-300 Hz)"},
+        "if": {"it's a pitched tone": "more noise, less sine, and a thump layer at 100-200 Hz",
+               "no punch": "a noise crack layer, 1-7 ms", "it's a kick drum": "a longer thud and slap echoes"},
     },
     "siren": {
         "family": "fx", "aka": ["alarm", "wobble"],

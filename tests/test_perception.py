@@ -182,3 +182,12 @@ def test_measure_tracks_reads_every_stem_from_one_render(monkeypatch, tmp_path):
     assert calls.count("render_stems") == 1
     assert r["tracks"]["Bass"]["energy_pct"]["low"] > 80 and r["tracks"]["Hats"]["energy_pct"]["high"] > 50
     assert not list(renders.iterdir())   # the stems are cleaned up
+
+
+def test_the_spectrogram_window_follows_the_length():
+    """A 1 s sound effect gets a 12 ms window (its 10-50 ms crack shows), a song the 93 ms one."""
+    from creaper import perception
+    assert perception.spectrogram_window(44100, 44100) == 512
+    assert perception.spectrogram_window(44100 * 5, 44100) == 2048
+    assert perception.spectrogram_window(44100 * 180, 44100) == 4096
+    assert perception.spectrogram_window(22050 * 180, 22050) == 2048

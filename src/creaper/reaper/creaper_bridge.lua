@@ -412,6 +412,38 @@ local function is_midi_cc_helper(name)
   return false
 end
 
+-- ReaEQ: a band's type is a named setting (BANDTYPE<n>, from 0), not a parameter, and its
+-- parameters are named for the type ("Freq-Band 2" becomes "Freq-Low Pass 2"). Numbers
+-- measured in the test REAPER, 2026-11-25 (notes/rig_probe_reaeq_types_2026_11_25.py).
+local REAEQ_TYPES = { [0] = "Low Shelf", "High Shelf", "Band (alt 2)", "Low Pass", "High Pass", "All Pass", "Notch",
+  "Band Pass", "Band", "Band (alt)", "Parallel Band Pass" }
+
+local function is_reaeq(t, fx) return (fx_name(t, fx) or ""):find("ReaEQ", 1, true) ~= nil end
+
+-- "Freq-Low Pass 2" / "type-band 2" -> 1 (from 0); a band without a number is the first.
+local function reaeq_band_of(name)
+  local rest = tostring(name):match("^%a+%-(.+)$")
+  if not rest then return nil end
+  local n = rest:match("(%d+)%s*$")
+  return n and (tonumber(n) - 1) or 0
+end
+
+local function reaeq_band_count(t, fx)
+  local n = 0
+  while reaper.TrackFX_GetNamedConfigParm(t, fx, "BANDTYPE" .. n) do n = n + 1 end
+  return n
+end
+
+local function reaeq_type_number(text)
+  local want = tostring(text):lower():gsub("[^%a%d]", "")
+  for k = 0, #REAEQ_TYPES do
+    if REAEQ_TYPES[k]:lower():gsub("[^%a%d]", "") == want then return k end
+  end
+  local names = {}
+  for k = 0, #REAEQ_TYPES do names[#names + 1] = REAEQ_TYPES[k] end
+  fail("ReaEQ has no band type '" .. tostring(text) .. "' (it has " .. table.concat(names, ", ") .. ")")
+end
+
 local function find_param(t, fx, ref)
   local count = reaper.TrackFX_GetNumParams(t, fx)
   local n = tonumber(ref)
@@ -431,6 +463,16 @@ local function find_param(t, fx, ref)
     end
   end
   if partial then return partial end
+  if is_reaeq(t, fx) then   -- "Freq-Band 2" after band 2 became a low pass: the same control of the same band
+    local kind, band = wanted:match("^(%a+)%-"), reaeq_band_of(wanted)
+    if kind and band then
+      for i = 0, count - 1 do
+        local _, name = reaper.TrackFX_GetParamName(t, fx, i, "")
+        if name:lower():match("^(%a+)%-") == kind and reaeq_band_of(name:lower()) == band
+          and not name:lower():find("global", 1, true) then return i end
+      end
+    end
+  end
   fail("no parameter matching '" .. tostring(ref) .. "' (get_fx_parameters lists them)")
 end
 
@@ -602,11 +644,10 @@ end
 -- Restores the parameter if anything goes wrong.
 -- ReaEQ's bands can be switched off (its 5th band, a high-pass, is off by default), so
 -- setting a band's frequency or gain would silently do nothing: switch that band on.
-local REAEQ_BANDS = { ["low shelf"] = 0, ["band 2"] = 1, ["band 3"] = 2, ["high shelf 4"] = 3, ["high pass 5"] = 4 }
 local function enable_reaeq_band(t, fx, param_name)
-  if not fx_name(t, fx):find("ReaEQ", 1, true) then return nil end
-  local kind, band = param_name:lower():match("^(%a+)%-(.+)$")
-  local index = band and REAEQ_BANDS[band]
+  if not is_reaeq(t, fx) then return nil end
+  local kind = param_name:lower():match("^(%a+)%-")
+  local index = reaeq_band_of(param_name:lower())
   if not index or (kind ~= "freq" and kind ~= "gain") then return nil end
   local ok, enabled = reaper.TrackFX_GetNamedConfigParm(t, fx, "BANDENABLED" .. index)
   if ok and enabled == "0" then
@@ -616,7 +657,24 @@ local function enable_reaeq_band(t, fx, param_name)
   return nil
 end
 
+local function set_reaeq_type(t, fx, change)
+  local band = reaeq_band_of(change.parameter)
+  if not band or band >= reaeq_band_count(t, fx) then
+    fail("ReaEQ has " .. reaeq_band_count(t, fx) .. " bands: name one as Type-Band 1 ... Type-Band " .. reaeq_band_count(t, fx))
+  end
+  if change.display_text == nil then fail("give the band's type as display_text, e.g. 'Low Pass'") end
+  local kind = reaeq_type_number(change.display_text)
+  reaper.TrackFX_SetNamedConfigParm(t, fx, "BANDTYPE" .. band, tostring(kind))
+  reaper.TrackFX_SetNamedConfigParm(t, fx, "BANDENABLED" .. band, "1")
+  return { name = "Type-Band " .. (band + 1), display = REAEQ_TYPES[kind],
+           note = "band " .. (band + 1) .. "'s controls are now named for it (Freq-" .. REAEQ_TYPES[kind] ..
+             (band > 0 and (" " .. (band + 1)) or "") .. "); the old names still find them" }
+end
+
 local function apply_param_change(t, fx, change)
+  if type(change.parameter) == "string" and change.parameter:lower():match("^type%-") and is_reaeq(t, fx) then
+    return set_reaeq_type(t, fx, change)
+  end
   local param = find_param(t, fx, change.parameter)
   local _, param_name = reaper.TrackFX_GetParamName(t, fx, param, "")
   if is_midi_cc_helper(param_name) then
@@ -981,6 +1039,22 @@ function commands.get_fx_parameters(p)
     elseif has_all_words(name:lower(), words) then
       matched = matched + 1
       if matched > offset and #params < limit then params[#params + 1] = param_info(t, fx, i, true) end
+    end
+  end
+  if is_reaeq(t, fx) then
+    local options = {}
+    for k = 0, #REAEQ_TYPES do options[#options + 1] = REAEQ_TYPES[k] end
+    for b = 0, reaeq_band_count(t, fx) - 1 do
+      local name = "Type-Band " .. (b + 1)
+      if has_all_words(name:lower(), words) then
+        matched = matched + 1
+        if matched > offset and #params < limit then
+          local _, kind = reaper.TrackFX_GetNamedConfigParm(t, fx, "BANDTYPE" .. b)
+          local _, on = reaper.TrackFX_GetNamedConfigParm(t, fx, "BANDENABLED" .. b)
+          params[#params + 1] = { name = name, display = REAEQ_TYPES[tonumber(kind)] or kind, enabled = on == "1",
+            options = options, setting = "a ReaEQ band setting, set with display_text (e.g. 'Low Pass')" }
+        end
+      end
     end
   end
   return {
@@ -1446,6 +1520,39 @@ function commands.describe_track(p)
            fx = summary.fx, volume_db = summary.volume_db }
 end
 
+-- A copy of a track right under it with its whole FX chain and every setting (the
+-- instrument's patch, effects, volume, pan, sends); its items too when p.items. REAPER's
+-- own duplicate action does the copying, so the copy and its FX get fresh GUIDs.
+function commands.duplicate_track(p)
+  local t = get_track(p.track)
+  if t == reaper.GetMasterTrack(0) then fail("the master track can't be duplicated") end
+  if reaper.GetMediaTrackInfo_Value(t, "I_FOLDERDEPTH") == 1 then
+    fail("'" .. track_name(t) .. "' is a folder: duplicate the tracks inside it one at a time")
+  end
+  return with_undo("duplicate track " .. track_name(t), function()
+    local selected = {}
+    for i = 0, reaper.CountSelectedTracks(0) - 1 do selected[#selected + 1] = reaper.GetSelectedTrack(0, i) end
+    local number = track_number(t)
+    reaper.SetOnlyTrackSelected(t)
+    reaper.Main_OnCommand(40062, 0) -- Track: Duplicate tracks (the copy goes right under it)
+    local copy = reaper.GetTrack(0, number)
+    if not copy or copy == t then fail("REAPER didn't duplicate the track") end
+    if not p.items then
+      for i = reaper.CountTrackMediaItems(copy) - 1, 0, -1 do
+        reaper.DeleteTrackMediaItem(copy, reaper.GetTrackMediaItem(copy, i))
+      end
+    end
+    reaper.GetSetMediaTrackInfo_String(copy, "P_NAME", p.name or (track_name(t) .. " copy"), true)
+    reaper.SetOnlyTrackSelected(copy)
+    reaper.SetTrackSelected(copy, false)
+    for _, s in ipairs(selected) do if reaper.ValidatePtr(s, "MediaTrack*") then reaper.SetTrackSelected(s, true) end end
+    local fx = {}
+    for i = 0, reaper.TrackFX_GetCount(copy) - 1 do fx[#fx + 1] = fx_name(copy, i) end
+    return { track = track_summary(copy), copied_from = track_ref(t), fx = fx,
+             items = reaper.CountTrackMediaItems(copy) }
+  end)
+end
+
 function commands.delete_track(p)
   local t = get_track(p.track, true)
   if t == reaper.GetMasterTrack(0) then fail("the master track can't be deleted") end
@@ -1775,6 +1882,30 @@ end
 function commands.describe_action(p)
   local id, name, named = lookup_action(p.command)
   return { command_id = id, name = name, named_id = named }
+end
+
+-- ReaEQ's band types (low pass, notch, band pass...) aren't parameters: they're named
+-- settings, BANDTYPE<n> with the band counted from 0. Sets a band's type and whether it's
+-- on, and says what the band's parameters are called afterwards.
+function commands.reaeq_band(p)
+  local t = get_track(p.track)
+  local fx = get_fx(t, p.fx)
+  if not fx_name(t, fx):find("ReaEQ", 1, true) then fail("that FX isn't ReaEQ") end
+  local band = int(p.band) - 1
+  local ok = reaper.TrackFX_GetNamedConfigParm(t, fx, "BANDTYPE" .. band)
+  if not ok then fail("ReaEQ has no band " .. (band + 1)) end
+  return with_undo("set ReaEQ band " .. (band + 1), function()
+    if p.type ~= nil then reaper.TrackFX_SetNamedConfigParm(t, fx, "BANDTYPE" .. band, tostring(int(p.type))) end
+    if p.enabled ~= nil then reaper.TrackFX_SetNamedConfigParm(t, fx, "BANDENABLED" .. band, p.enabled and "1" or "0") end
+    local _, kind = reaper.TrackFX_GetNamedConfigParm(t, fx, "BANDTYPE" .. band)
+    local _, on = reaper.TrackFX_GetNamedConfigParm(t, fx, "BANDENABLED" .. band)
+    local names = {}
+    for i = 0, reaper.TrackFX_GetNumParams(t, fx) - 1 do
+      local _, name = reaper.TrackFX_GetParamName(t, fx, i, "")
+      names[#names + 1] = name
+    end
+    return { band = band + 1, type = tonumber(kind), enabled = on == "1", parameters = names }
+  end)
 end
 
 function commands.run_action(p)
@@ -3929,15 +4060,32 @@ function commands.write_automation(p)
     end
     if #points == 0 then fail("give at least one automation point") end
     table.sort(points, function(a, b) return a.time < b.time end)
+    local removed, between = 0, {}
     if p.replace ~= false then
-      reaper.DeleteEnvelopePointRange(env, points[1].time - 1e-6, points[#points].time + 1e-6)
+      local from, to = points[1].time - 1e-6, points[#points].time + 1e-6
+      -- Say what the range delete takes: a point between the new ones that isn't at one of
+      -- their times was someone's earlier move (Fable lost two shell swells this way, unseen).
+      for i = 0, reaper.CountEnvelopePoints(env) - 1 do
+        local _, time = reaper.GetEnvelopePoint(env, i)
+        if time >= from and time <= to then
+          removed = removed + 1
+          local at_new = false
+          for _, pt in ipairs(points) do
+            if math.abs(pt.time - time) < 0.001 then at_new = true; break end
+          end
+          if not at_new then between[#between + 1] = time end
+        end
+      end
+      reaper.DeleteEnvelopePointRange(env, from, to)
     end
     for _, pt in ipairs(points) do reaper.InsertEnvelopePoint(env, pt.time, pt.value, pt.shape, 0, false, true) end
     reaper.Envelope_SortPoints(env)
     activate_envelope(env)
     return {
       envelope = envelope_label(t, env), track = track_ref(t), points_written = #points,
-      total_points = reaper.CountEnvelopePoints(env),
+      total_points = reaper.CountEnvelopePoints(env), points_replaced = removed,
+      earlier_points_removed = #between > 0 and {
+        count = #between, from = time_to_pos(between[1]), to = time_to_pos(between[#between]) } or nil,
       from = describe_point(t, env, kind, fx, param, points[1].time, points[1].value, points[1].shape),
       to = describe_point(t, env, kind, fx, param, points[#points].time, points[#points].value, points[#points].shape),
     }

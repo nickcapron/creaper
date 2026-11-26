@@ -169,9 +169,22 @@ PROFILES: tuple[Profile, ...] = (
         "ReaSynth", "instrument",
         "REAPER's simple synth (square, saw, triangle and sine mix, ADSR). It plays notes shorter than about "
         "25 ms as nothing, so for clicks and ticks use 25 ms or longer notes and shape them with Decay and "
-        "Sustain -inf. Its default is a pure sine: add Saw or Square mix for anything that needs harmonics.",
+        "Sustain -inf. Its default is a pure sine: add Saw or Square mix for anything that needs harmonics. "
+        "Portamento is milliseconds per semitone, a straight glide (measured 2026-11-25: at 50, C3 to C4 was "
+        "4 semitones up after 200 ms and there by 600; at 10, 10 ms a semitone): it glides when a note starts "
+        "while another still plays, so a pitch drop is a short note at the top and the target note overlapping "
+        "it, with Portamento = the drop's time / its semitones (30 semitones in 45 ms: 1.5).",
         controls={"attack": "Attack", "decay": "Decay", "sustain": "Sustain", "release": "Release",
-                  "saw": "Saw mix", "square": "Square mix", "triangle": "Triangle mix", "volume": "Volume"},
+                  "saw": "Saw mix", "square": "Square mix", "triangle": "Triangle mix", "volume": "Volume",
+                  "glide": "Portamento"},
+    ),
+    Profile(
+        "ReaSamplOmatic5000", "instrument",
+        "REAPER's sampler (build_drum_kit and build_sampled_instrument load it). Measured 2026-11-25: Volume "
+        "runs to +6 dB and no higher (a quieter sample needs the track's fader); Decay goes no shorter than "
+        "10 ms, so a click or crack under 10 ms is the Noise Hit's (decay from 1 ms) or the sample cut short "
+        "with Release; Attack 0-2000 ms, Release 0-2000.",
+        controls={"volume": "Volume", "attack": "Attack", "decay": "Decay", "sustain": "Sustain", "release": "Release"},
     ),
     Profile(
         "Rev INTENSITY", "reverb",
@@ -238,8 +251,46 @@ PROFILES: tuple[Profile, ...] = (
     Profile(
         "RBJ Highpass/Lowpass Filters", "filter",
         "REAPER's JS high and low pass pair. HPF only reaches 1000 Hz (a higher value is clamped to it); "
-        "for a high pass above 1 kHz (tape hiss, a thin telephone part) use ReaEQ. LPF runs to 22 kHz.",
+        "for a high pass above 1 kHz (tape hiss, a thin telephone part) use ReaEQ. LPF runs from 1 kHz to 22 kHz "
+        "and no lower: a low pass under 1 kHz (a thud at 200 Hz) is a ReaEQ band set to Low Pass (Type-Band 2), "
+        "or for noise, the Noise Hit's own filters.",
         controls={"high-pass": "HPF", "low-pass": "LPF", "gain": "Gain"},
+    ),
+    Profile(
+        "ReaEQ", "eq",
+        "REAPER's EQ: five bands by default (1 low shelf, 2 and 3 bands, 4 high shelf, 5 a high pass that starts "
+        "switched off; setting a band's Freq or Gain switches it on). Any band can be another type: "
+        "set_fx_parameters with parameter 'Type-Band 2' and display_text 'Low Pass' (or High Pass, Band Pass, "
+        "Notch, Low Shelf, High Shelf, Band, All Pass); get_fx_parameters lists each band's type. Its controls "
+        "then take the type's name (Freq-Low Pass 2), and the old names still find them. Its low and high pass "
+        "are 12 dB per octave, 3 dB down at the Freq set (measured 2026-11-25): a steep cut is two bands of the "
+        "same type at the same Freq. Freq is in Hz, Gain in dB, BW in octaves.",
+        controls={"type": "Type-Band 2", "frequency": "Freq-Band 2", "gain": "Gain-Band 2", "width": "BW-Band 2"},
+    ),
+    Profile(
+        "Resonant Lowpass Filter", "filter",
+        "REAPER's JS low pass, 20 Hz to 20 kHz, 12 dB per octave. Its Frequency is not the corner: worked out "
+        "from its code (2026-11-25), at Resonance 0.3 (flat, no peak) the sound is 3 dB down at a third of the "
+        "Frequency shown and about 19 dB down at the Frequency itself; at its default 0.8 it peaks 6 dB at a "
+        "quarter. So for a corner at X Hz: Resonance 0.3, Frequency 3 x X (a thud low-passed at 230 Hz: 700). "
+        "Steeper: two in a row.",
+        controls={"cutoff": "Frequency (Hz)", "resonance": "Resonance"},
+    ),
+    Profile(
+        "Noise Hit (creaper)", "instrument",
+        "creaper's own noise instrument (installed by creaper install-bridge, added as 'JS: creaper/noise_hit.jsfx'): "
+        "every MIDI note plays one burst of noise with its own envelope, for a sound effect's crack, thud, hiss, "
+        "body or fireball, with no sampler or freezing. Times in ms (Decay is the time to fall 20 dB, from 1 ms: a "
+        "3 ms decay is a click), filters in Hz, 12 or 24 dB per octave: High-pass, Low-pass, and Low-pass sweeps "
+        "to (Hz) over Sweep time (ms) for a fireball (8000 down to 200 over 60-90 ms). White or Pink. Seed 0 is new "
+        "noise every hit; a seed makes the same note render the same every time (exports don't move), another "
+        "note other noise, and Key follow 1 moves the filters with the note (variations a semitone apart). "
+        "Velocity: half velocity is 12 dB down (Velocity 0: every hit full). Note-offs are ignored. Measured in "
+        "the test REAPER 2026-11-25: decay 200 ms fell 20 dB in 198; high-pass 2 kHz left nothing under 1 kHz; "
+        "low-pass 300 Hz left 0.1% over 600 Hz. Level (dB) -6 peaks near -11 dBFS full-band.",
+        controls={"decay": "Decay (ms to fall 20 dB)", "attack": "Attack (ms)", "high-pass": "High-pass (Hz)",
+                  "low-pass": "Low-pass (Hz)", "sweep to": "Low-pass sweeps to (Hz, 0 = no sweep)",
+                  "sweep time": "Sweep time (ms)", "seed": "Seed (0 = new noise every hit)", "level": "Level (dB)"},
     ),
 )
 
