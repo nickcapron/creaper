@@ -241,9 +241,34 @@ def spectrogram_png(audio: np.ndarray, fs: int, lines: list[float] = (), width: 
     (16 kHz) on a log scale, loudness as colour (dark = quiet, yellow = loud, relative
     to the loudest point). Faint horizontal lines at 100 Hz, 1 kHz and 10 kHz; white
     vertical lines at `lines` (seconds, e.g. section starts)."""
+    img, duration = _spectrogram_db(audio, fs, width, height, min_hz, max_hz)
+    return _png(_spectrogram_rgb(img, img.max(), duration, lines, height, min_hz, max_hz, floor_db))
+
+
+def spectrogram_pair_png(first: tuple[np.ndarray, int], second: tuple[np.ndarray, int], width: int = 1200,
+                         height: int = 300, min_hz: float = 30.0, max_hz: float = 16000.0,
+                         floor_db: float = -80.0) -> bytes:
+    """Two sounds one above the other on the same time and colour scale (the shorter is
+    padded with silence): to compare a new sound with the one it replaces by eye."""
+    n = max(len(first[0]), len(second[0]) * first[1] // second[1])
+    imgs = []
+    for audio, fs in (first, second):
+        x = np.asarray(audio, dtype=float)
+        x = x.mean(axis=1) if x.ndim > 1 else x
+        x = np.pad(x, (0, max(0, n * fs // first[1] - len(x))))
+        imgs.append(_spectrogram_db(x, fs, width, height, min_hz, max_hz))
+    top = max(i.max() for i, _ in imgs)
+    rows = [_spectrogram_rgb(i, top, d, (), height, min_hz, max_hz, floor_db) for i, d in imgs]
+    gap = np.full((6, width, 3), 255, dtype=np.uint8)
+    return _png(np.vstack([rows[0], gap, rows[1]]))
+
+
+def _spectrogram_db(audio: np.ndarray, fs: int, width: int, height: int, min_hz: float,
+                    max_hz: float) -> tuple[np.ndarray, float]:
     x = np.asarray(audio, dtype=float)
     if x.ndim > 1:
         x = x.mean(axis=1)
+    duration = len(x) / fs
     nper = spectrogram_window(len(x), fs, width)
     if len(x) < nper:  # a very short render: scipy refused a window longer than the sound
         x = np.pad(x, (0, nper - len(x)))
@@ -254,19 +279,24 @@ def spectrogram_png(audio: np.ndarray, fs: int, lines: list[float] = (), width: 
     idx = np.clip(np.searchsorted(f, rows), 1, len(f) - 1)
     img = 10 * np.log10(power[idx])               # height x frames
     cols = np.linspace(0, img.shape[1] - 1, width).astype(int) if img.shape[1] else np.zeros(width, int)
-    img = img[:, cols]
-    img = (img - img.max() - floor_db) / -floor_db
+    return img[:, cols], duration
+
+
+def _spectrogram_rgb(img: np.ndarray, top: float, duration: float, lines, height: int, min_hz: float,
+                     max_hz: float, floor_db: float) -> np.ndarray:
+    width = img.shape[1]
+    rows = np.geomspace(min_hz, max_hz, height)
+    img = (img - top - floor_db) / -floor_db
     rgb = _colour(img[::-1])
     for hz in GRID_HZ:
         y = height - 1 - int(np.searchsorted(rows, hz))
         if 0 <= y < height:
             rgb[y] = (rgb[y] * 0.5 + 60).astype(np.uint8)
-    duration = len(x) / fs
     for sec in lines:
         col = int(sec / duration * (width - 1)) if duration else -1
         if 0 <= col < width:
             rgb[:, col] = 255
-    return _png(rgb)
+    return rgb
 
 
 # ------------------------------------------------------------------- endings

@@ -422,3 +422,21 @@ def test_the_python_installer_is_only_run_when_python_signed_it():
     guard = ps1[check:run]
     assert "$signature.Status -ne 'Valid'" in guard and "Python Software Foundation" in guard
     assert "Remove-Item -Force $setup" in guard and "return" in guard
+
+
+def test_a_set_of_files_goes_in_end_to_end_with_a_region_each(monkeypatch):
+    calls = []
+
+    def fake(cmd, **kw):
+        calls.append((cmd, kw))
+        if cmd == "insert_audio_file":
+            start = kw.get("start_seconds") or 0.0
+            return {"id": f"{{I{len(calls)}}}", "start": {"seconds": start}, "end": {"seconds": start + 0.5},
+                    "length_seconds": 0.5}
+        return {}
+    monkeypatch.setattr(server, "call", fake)
+    out = server.insert_audio_file(paths=["C:/s/boom.wav", "C:/s/boom_2.wav"], track="Set", gap_s=1.0)
+    inserts = [kw for c, kw in calls if c == "insert_audio_file"]
+    regions = [kw for c, kw in calls if c == "add_marker"]
+    assert out["inserted"] == 2 and inserts[1]["start_seconds"] == 1.5
+    assert [r["name"] for r in regions] == ["boom", "boom_2"] and regions[1]["end_seconds"] == 2.0

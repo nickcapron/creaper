@@ -3,6 +3,7 @@ loops in time and key, and build drum kits from samples in REAPER's own sampler.
 
 from __future__ import annotations
 
+import fnmatch
 import math
 
 import os
@@ -215,17 +216,30 @@ def find_samples(
 
 
 @tool(annotations=READ_ONLY)
-def analyze_sample(path: Annotated[str, Field(description=(
-        "Full path of an audio file, or of a folder to measure every audio file in it at once"))]) -> dict:
+def analyze_sample(
+    path: Annotated[str, Field(description=(
+        "Full path of an audio file, or of a folder to measure every audio file in it at once"))],
+    only: Annotated[str | None, Field(description=(
+        "A folder: only files whose name matches this pattern, e.g. 'boom*' or 'hit_*'"))] = None,
+    compare_to: Annotated[str | None, Field(description=(
+        "A folder: a second folder (e.g. the game's current sounds) to compare against, sound by "
+        "sound: one row per name, variations averaged, with the largest gaps listed"))] = None,
+) -> dict:
     """Listens to one sample: loop or one-shot, what drum it sounds like or what pitch it
     plays, a loop's tempo and length in bars and its key, and whether it starts late.
     Levels: loudest_300ms_lu is how games level a one-shot (its loudest 300 ms, K-weighted,
     LUFS: export_regions' loudness_lu sets it); level_db is only the unweighted RMS of the
     300 ms after the onset, for choosing drum samples, and reads a swelling sound far low.
     A folder (exported sound effects): each file's loudest_300ms_lu, peak, length, low end,
-    brightness, attack and decay (ms to fall 20 dB) in one call, without the listening."""
+    brightness, attack and decay (ms to fall 20 dB), high and air share, tail level at 300
+    and 800 ms, left-right alikeness and crest in one call, without the listening.
+    compare_to= puts a folder beside another (a new set against the one the user likes)."""
     if Path(path).is_dir():
-        return _measure_folder(Path(path))
+        if compare_to:
+            return _compare_folders(Path(path), Path(compare_to), only)
+        return _measure_folder(Path(path), only)
+    if only or compare_to:
+        raise ValueError("only= and compare_to= are for a folder")
     path = _check_audio(path)
     result = samplelib.analyze(path)
     library.remember(path, result)
@@ -242,11 +256,20 @@ def analyze_sample(path: Annotated[str, Field(description=(
 MEASURE_LIMIT = 500
 
 
-def _measure_folder(folder: Path) -> dict:
-    from . import sfx_tools   # here: importing it at the top would register its tools early
-    files = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in samplelib.AUDIO_EXTENSIONS)
+def _folder_files(folder: Path, only: str | None) -> list[Path]:
+    if not folder.is_dir():
+        raise ValueError(f"not a folder: {folder}")
+    files = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in samplelib.AUDIO_EXTENSIONS
+                   and (not only or fnmatch.fnmatch(p.name.lower(), only.lower())
+                        or fnmatch.fnmatch(p.stem.lower(), only.lower())))
     if not files:
-        raise ValueError(f"no audio files in {folder}")
+        raise ValueError(f"no audio files in {folder}" + (f" matching '{only}'" if only else ""))
+    return files
+
+
+def _measure_folder(folder: Path, only: str | None = None) -> dict:
+    from . import sfx_tools   # here: importing it at the top would register its tools early
+    files = _folder_files(folder, only)
     rows, unread = [], []
     for p in files[:MEASURE_LIMIT]:
         try:
@@ -260,13 +283,63 @@ def _measure_folder(folder: Path) -> dict:
                      "peak_dbfs": round(20 * math.log10(peak), 2) if peak > 0 else None,
                      "length_s": round(len(audio) / fs, 3), "channels": audio.shape[1],
                      "sub_pct": weight.get("sub_pct"), "body_pct": weight.get("body_pct"),
-                     **(sfx_tools.hit_shape(audio, fs) if audio.size else {})})
+                     **(sfx_tools.hit_shape(audio, fs) if audio.size else {}),
+                     **(sfx_tools.texture(audio, fs) if audio.size else {})})
     out: dict = {"folder": str(folder), "measured": len(rows), "files": rows}
     if len(files) > MEASURE_LIMIT:
         out["not_measured"] = f"{len(files) - MEASURE_LIMIT} more files: measure a smaller folder"
     if unread:
         out["unreadable"] = unread
     return out
+
+
+COMPARED = ("loudest_300ms_lu", "length_s", "sub_pct", "body_pct", "high_pct", "air_pct", "brightness_hz",
+            "attack_ms", "decay_ms", "at_300ms_db", "at_800ms_db", "lr_alike", "crest_db")
+# how big a gap is worth listing, per measure
+GAP_AT = {"loudest_300ms_lu": 1.0, "length_s": 0.2, "sub_pct": 10, "body_pct": 10, "high_pct": 10, "air_pct": 4,
+          "brightness_hz": 400, "attack_ms": 5, "decay_ms": 100, "at_300ms_db": 4, "at_800ms_db": 4, "lr_alike": 0.2,
+          "crest_db": 3}
+
+
+def _sound_name(file_name: str) -> str:
+    return re.sub(r"_\d+$", "", Path(file_name).stem)
+
+
+def _by_sound(rows: list[dict]) -> dict[str, dict]:
+    groups: dict[str, list[dict]] = {}
+    for r in rows:
+        groups.setdefault(_sound_name(r["file"]), []).append(r)
+    out = {}
+    for name, rs in groups.items():
+        avg = {"files": len(rs)}
+        for k in COMPARED:
+            vals = [r[k] for r in rs if isinstance(r.get(k), (int, float)) and not isinstance(r.get(k), bool)]
+            avg[k] = round(float(np.mean(vals)), 2) if vals else None
+        out[name] = avg
+    return out
+
+
+def _compare_folders(folder: Path, other: Path, only: str | None) -> dict:
+    """One row per sound name in both folders: this set, the other, and the difference."""
+    mine = _by_sound(_measure_folder(folder, only)["files"])
+    theirs = _by_sound(_measure_folder(other, only)["files"])
+    sounds, gaps = {}, []
+    for name in sorted(set(mine) & set(theirs)):
+        row = {}
+        for k in COMPARED:
+            a, b = mine[name].get(k), theirs[name].get(k)
+            if a is None and b is None:
+                continue
+            d = round(a - b, 2) if a is not None and b is not None else None
+            row[k] = [a, b, d]
+            if d is not None and abs(d) >= GAP_AT[k]:
+                gaps.append((abs(d) / GAP_AT[k], f"{name} {k}: {a} vs {b}"))
+        row["files"] = [mine[name]["files"], theirs[name]["files"]]
+        sounds[name] = row
+    return {"folder": str(folder), "compared_to": str(other),
+            "columns": "each measure is [this folder, compared_to, difference]",
+            "sounds": sounds, "largest_gaps": [g for _, g in sorted(gaps, reverse=True)[:15]],
+            "only_here": sorted(set(mine) - set(theirs)), "only_there": sorted(set(theirs) - set(mine))}
 
 
 @tool()

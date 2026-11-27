@@ -178,6 +178,42 @@ def hit_shape(audio: np.ndarray, fs: int) -> dict:
             "attack_ms": near - start, "decay_ms": int(loud[-1]) + 1 if len(loud) else 0}
 
 
+def texture(audio: np.ndarray, fs: int) -> dict:
+    """What told a liked code-made battle set from one heard as 'Atari' (2026-11-26), beyond
+    level and low end: high_pct and air_pct (energy above 2 kHz and 5 kHz: a hit that plays
+    hundreds of times must not be hiss, nor a pure low tone), at_300ms_db and at_800ms_db (a
+    50 ms window there against the loudest 50 ms: a boom that holds near its peak against a
+    burst with one decay; None when the file is shorter), lr_alike (correlation of left and
+    right, 1 = mono, None for mono files: the liked tails were 0.1-0.4, the rejected 0.45-0.8)
+    and crest_db (peak over average)."""
+    a = np.asarray(audio, dtype=float)
+    a = a[:, None] if a.ndim == 1 else a
+    mono = a.mean(axis=1)
+    if not len(mono):
+        return {}
+    power = np.abs(np.fft.rfft(mono)) ** 2
+    freqs = np.fft.rfftfreq(len(mono), 1 / fs)
+    total = float(power.sum()) or 1e-20
+    w = max(1, int(0.05 * fs))
+    frames = mono[: len(mono) // w * w].reshape(-1, w)
+    level = 10 * np.log10((frames ** 2).mean(axis=1) + 1e-20) if len(frames) else np.array([-200.0])
+    top = float(level.max())
+
+    def at(seconds):
+        k = int(seconds * fs) // w
+        return round(float(level[k]) - top, 1) if k < len(level) else None
+    lr = None
+    if a.shape[1] > 1 and a[:, 0].std() > 0 and a[:, 1].std() > 0:
+        lr = round(float(np.corrcoef(a[:, 0], a[:, 1])[0, 1]), 2)
+    rms = float(np.sqrt((mono ** 2).mean()))
+    return {"high_pct": round(100 * float(power[freqs >= 2000].sum()) / total, 1),
+            "air_pct": round(100 * float(power[freqs >= 5000].sum()) / total, 1),
+            "at_300ms_db": at(0.3), "at_800ms_db": at(0.8), "lr_alike": lr,
+            "crest_db": round(20 * math.log10(float(np.abs(mono).max()) / rms), 1) if rms > 0 else None}
+
+
+COMPACT_OVER = 20          # export_regions replies (12,600 characters a call on a 61-file set) shrink past this
+COMPACT_KEYS = ("file", "loudest_300ms_lu", "peak_dbfs", "limited_db", "length_s", "tail_cut_off", "pitched_sub")
 LOUD_WINDOW_S = 0.3        # a one-shot's level: its loudest 300 ms
 END_FADE_MS = 24.0         # the fade on a sound its region cuts off (Fable added 24 ms by hand)
 HEAVY_LIMIT_DB = 6.0       # more limiting than this to reach a loudness flattens the hit
@@ -498,6 +534,8 @@ def export_regions(
         if clipped:
             problems.append(f"{region['name']}: {clipped} samples clipped")
         files.append(entry)
+    if len(files) > COMPACT_OVER:   # a whole game set: one short row per file, the problems in full
+        files = [{k: e[k] for k in COMPACT_KEYS if e.get(k) is not None} for e in files]
     result: dict = {"folder": str(out_dir), "exported": len(files), "files": files,
                     "format": f"WAV {bit_depth}-bit {fs} Hz"}
     if isinstance(loudness_lu, dict):

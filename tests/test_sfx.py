@@ -280,3 +280,69 @@ def test_a_hits_shape_is_its_brightness_attack_and_decay():
     tone = np.sin(2 * np.pi * 1000 * t) * ramp * 10 ** (-20 / 20 * np.maximum(0, t - 0.01) / 0.2)   # -20 dB 200 ms after
     got = x.hit_shape(tone[:, None], FS)
     assert 900 < got["brightness_hz"] < 1100 and 5 <= got["attack_ms"] <= 10 and 190 <= got["decay_ms"] <= 215
+
+
+# ---- what told a liked code-made set from one heard as "Atari" (2026-11-26)
+
+def test_texture_measures_highs_tail_width_and_crest():
+    rng = np.random.default_rng(1)
+    t = np.arange(int(1.0 * FS)) / FS
+    hiss = rng.standard_normal(len(t)) * np.exp(-t / 0.15)
+    wide = np.stack([hiss, rng.standard_normal(len(t)) * np.exp(-t / 0.15)], axis=1)
+    got = x.texture(wide, FS)
+    assert got["high_pct"] > 80 and got["air_pct"] > 50 and abs(got["lr_alike"]) < 0.1
+    assert got["at_300ms_db"] < got["at_800ms_db"] + 30 and got["at_800ms_db"] < -40   # one decay: deep by 0.8 s
+    plateau = np.sin(2 * np.pi * 60 * t) * np.minimum(1, np.exp(-(t - 0.5) / 0.3))     # holds to 0.5 s, then rolls
+    held = x.texture(plateau[:, None], FS)
+    assert held["at_300ms_db"] > -1.5 and held["high_pct"] < 1 and held["lr_alike"] is None
+    assert x.texture(np.stack([plateau, plateau], axis=1), FS)["lr_alike"] == 1.0
+    short = x.texture(plateau[: int(0.5 * FS), None], FS)
+    assert short["at_800ms_db"] is None
+
+
+def test_a_folder_is_compared_with_the_set_the_user_likes_sound_by_sound(tmp_path):
+    from creaper import sample_tools
+    new, old = tmp_path / "new", tmp_path / "old"
+    new.mkdir(), old.mkdir()
+    for k in ("", "_2"):
+        sf.write(str(new / f"boom{k}.wav"), hit(0.6, 0)[:, 0] * 0.5, FS)
+        sf.write(str(old / f"boom{k}.wav"), hit(0.6, 0)[:, 0] * 0.05, FS)       # 20 dB quieter
+    sf.write(str(new / "zap.wav"), hit(0.3, 0)[:, 0], FS)
+    sf.write(str(old / "hit_dirt.wav"), hit(0.3, 0)[:, 0], FS)
+    r = sample_tools.analyze_sample(str(new), compare_to=str(old))
+    a, b, d = r["sounds"]["boom"]["loudest_300ms_lu"]
+    assert abs(d - 20) < 0.1 and r["sounds"]["boom"]["files"] == [2, 2]
+    assert r["largest_gaps"][0].startswith("boom loudest_300ms_lu")
+    assert r["only_here"] == ["zap"] and r["only_there"] == ["hit_dirt"]
+    only = sample_tools.analyze_sample(str(new), only="boom*")
+    assert [f["file"] for f in only["files"]] == ["boom.wav", "boom_2.wav"] and "air_pct" in only["files"][0]
+
+
+def test_a_big_set_comes_back_one_short_row_per_file(tmp_path, monkeypatch):
+    renders = tmp_path / "r"
+    renders.mkdir()
+    n = x.COMPACT_OVER + 2
+    total = np.zeros((int(n * FS), 1))
+    regions = []
+    for k in range(n):
+        total[k * FS: k * FS + int(0.3 * FS), 0] += hit(0.3, 0)[:, 0]
+        regions.append({"name": f"hit_{k}", "start": {"seconds": float(k)}, "end": {"seconds": k + 0.8}})
+    sf.write(str(renders / "r.wav"), total, FS, subtype="FLOAT")
+    monkeypatch.setattr(x, "call", lambda cmd, **kw: {"get_project_overview": {"regions": regions}, "project_paths": {},
+                                                      "render_audio": {"files": [str(renders / "r.wav")]}}[cmd])
+    monkeypatch.setattr(x.export_tools, "_check_renders", lambda files: None)
+    r = x.export_regions(folder=str(tmp_path / "sfx"), loudness_lu=-16)
+    assert r["exported"] == n and set(r["files"][0]) <= set(x.COMPACT_KEYS) and "loudest_300ms_lu" in r["files"][0]
+
+
+def test_two_files_are_drawn_one_above_the_other(tmp_path):
+    from creaper import ear_tools, perception
+    a, b = tmp_path / "a.wav", tmp_path / "b.wav"
+    sf.write(str(a), hit(0.3, 0)[:, 0], FS)
+    sf.write(str(b), hit(0.6, 0)[:, 0] * 0.1, FS)
+    legend, img = ear_tools.show_spectrogram(path=str(a), beside=str(b))
+    assert legend["top"] == str(a) and legend["bottom"] == str(b) and legend["width_is"].startswith("0.60")
+    png = perception.spectrogram_pair_png((hit(0.3, 0), FS), (hit(0.6, 0), FS))
+    assert png[:8] == b"\x89PNG\r\n\x1a\n" and img.data[:4] == b"\x89PNG"
+    one, _ = ear_tools.show_spectrogram(path=str(a))
+    assert "bottom" not in one

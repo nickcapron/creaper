@@ -1781,17 +1781,31 @@ def delete_item(item_id: Annotated[str, Field(description='Item id (audio or MID
 
 @tool()
 def insert_audio_file(
-    path: Annotated[str, Field(description="Full path of an audio (wav, flac, mp3, aiff, ogg...) or MIDI file")],
-    track: TrackRef,
+    path: Annotated[str | None, Field(description="Full path of an audio (wav, flac, mp3, aiff, ogg...) or MIDI file")] = None,
+    track: TrackRef = None,
     start_bar: Annotated[float | None, Field(ge=1, description="Default: the edit cursor")] = None,
     start_beat: Beat = None,
+    paths: Annotated[list[str] | None, Field(description=(
+        "Several audio files in place of path, laid end to end on the track in this order: a set of "
+        "sound effects made elsewhere (code, another tool), to export or edit here"))] = None,
+    gap_s: Annotated[float, Field(ge=0, le=30, description="With paths: seconds of silence between files")] = 1.0,
+    regions: Annotated[bool, Field(description="With paths: a region over each file, named as the file without "
+                                               "its extension, so export_regions writes them back by name")] = True,
 ) -> dict:
     """Imports an audio or MIDI file from disk onto a track as a new item, as is: at
     its own tempo and pitch. For loops that should be stretched to the project tempo
     and moved into key, use place_loop; find_samples searches the sample folders.
     A MIDI file's SysEx messages are left out when the track plays a hardware synth
     (they could overwrite its stored programs). Returns the new item's id, position
-    and length."""
+    and length. paths= imports a whole set in one call, one region per file."""
+    if track is None:
+        raise ValueError("give the track to put the file on")
+    if paths:
+        if path:
+            raise ValueError("give path or paths, not both")
+        return _insert_files(paths, track, start_bar, start_beat, gap_s, regions)
+    if not path:
+        raise ValueError("give path (or paths for several files)")
     result = call("insert_audio_file", timeout=120.0, path=path, track=track, start_bar=start_bar, start_beat=start_beat)
     if isinstance(result, dict) and result.get("sysex_removed"):
         result["note"] = (f"{result['sysex_removed']} SysEx message(s) in the file were left out: this track plays a "
@@ -1799,6 +1813,27 @@ def insert_audio_file(
                           "controllers are all there. A synth sound goes into the song with load_hardware_sound "
                           "track=..., bar=....")
     return result
+
+
+def _insert_files(paths: list[str], track, start_bar, start_beat, gap_s: float, regions: bool) -> dict:
+    placed, at = [], None
+    for f in paths:
+        pos = {"start_seconds": at} if at is not None else {"start_bar": start_bar, "start_beat": start_beat}
+        try:
+            item = call("insert_audio_file", timeout=120.0, path=f, track=track, **pos)
+        except BridgeError as e:
+            return {"inserted": len(placed), "items": placed, "failed": {"path": f, "error": str(e)},
+                    "not_inserted": paths[len(placed):]}
+        start, end = item["start"]["seconds"], item["end"]["seconds"]
+        row = {"file": Path(f).name, "id": item["id"], "start_seconds": round(start, 3),
+               "length_seconds": item.get("length_seconds")}
+        if regions:
+            call("add_marker", name=Path(f).stem, start_seconds=start, end_seconds=end)
+            row["region"] = Path(f).stem
+        placed.append(row)
+        at = end + gap_s
+    return {"inserted": len(placed), "track": track, "items": placed,
+            "regions": regions, "note": "export_regions writes each region back as its file" if regions else None}
 
 
 # ----------------------------------------------------------------- MIDI edits

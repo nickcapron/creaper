@@ -205,9 +205,10 @@ def test_the_hardware_guide_orders_the_flow():
 def test_the_sfx_guide_carries_what_the_hold_the_line_job_lacked():
     """Fable's job, 2026-11-24: levels set by hand over nine export rounds, noise that moved
     on every render, swells wiped by write_automation, and no word that code does noise and
-    physics as well."""
+    physics better (a blind in-game test, 2026-11-26)."""
     g = " ".join(jobs.text("sfx").split())
-    for said in ("loudness_lu", "freeze_tracks", "separate calls", "in code", "add_marker(markers=",
+    for said in ("loudness_lu", "freeze_tracks", "separate calls", "write them in code", "insert_audio_file",
+                 "add_marker(markers=",
                  'sound_design_guide("battle', "analyze_sample on the folder"):
         assert said in g, said
 

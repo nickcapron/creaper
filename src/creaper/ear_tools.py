@@ -346,13 +346,23 @@ def show_spectrogram(
     track: Annotated[str | int, Field(description='"master" for the mix, or a track')] = "master",
     start_bar: Bar = None,
     end_bar: Annotated[float | None, Field(description="Default: the end of the project")] = None,
+    path: Annotated[str | None, Field(description=(
+        "An audio file to draw instead of the project (e.g. an exported sound effect)"))] = None,
+    beside: Annotated[str | None, Field(description=(
+        "With path: a second file drawn under it on the same time and colour scale (the sound it replaces)"))] = None,
 ):
     """A picture of the sound to look at, since you can't hear it: time left to right,
     frequency bottom (30 Hz) to top (16 kHz, log scale), loudness as colour (black
     quiet, purple/orange mid, yellow loud). Faint horizontal lines mark 100 Hz, 1 kHz
     and 10 kHz; white vertical lines mark section starts. Read it for: mud (a solid
     band at 200-500 Hz), harshness (bright 2-5 kHz), empty or crowded sections,
-    clipping or pumping, a vocal masked by other parts, sections that look identical."""
+    clipping or pumping, a vocal masked by other parts, sections that look identical.
+    path= draws a file, beside= a second one under it: for sound effects, a horizontal
+    line is a held tone, stairs are stepped pitch, an even block is static noise."""
+    if path:
+        return _file_spectrogram(path, beside)
+    if beside:
+        raise ValueError("beside= needs path=: two files, one above the other")
     audio, fs, render = _render(track, start_bar, end_bar)
     t0, t1 = render["start"]["seconds"], render["end"]["seconds"]
     overview = call("get_project_overview")
@@ -370,6 +380,29 @@ def show_spectrogram(
     }
     legend["time_detail_note"] = (f"events shorter than about {legend['time_detail_ms']:g} ms smear together: a shorter "
                                   "stretch (start_bar/end_bar) shows finer time")
+    return [legend, Image(data=png, format="png")]
+
+
+def _file_spectrogram(path: str, beside: str | None):
+    files = [path] + ([beside] if beside else [])
+    loaded = []
+    for f in files:
+        if not Path(f).is_file():
+            raise ValueError(f"no such file: {f}")
+        audio, fs = sf.read(f, dtype="float64", always_2d=True)
+        loaded.append((audio, fs))
+    if beside:
+        png = perception.spectrogram_pair_png(loaded[0], loaded[1])
+    else:
+        png = perception.spectrogram_png(*loaded[0])
+    longest = max(len(a) / fs for a, fs in loaded)
+    legend = {"top": path, "width_is": f"{longest:.2f} s, left to right",
+              "rows": "bottom 30 Hz, lines at 100 Hz (lower), 1 kHz (middle), 10 kHz (upper), top 16 kHz",
+              "time_detail_ms": round(1000 * perception.spectrogram_window(len(loaded[0][0]), loaded[0][1])
+                                      / loaded[0][1], 1)}
+    if beside:
+        legend["bottom"] = beside
+        legend["scale"] = "same time and colour scale for both; the shorter is padded with silence"
     return [legend, Image(data=png, format="png")]
 
 
