@@ -19,3 +19,11 @@ A hardware synth or effects device, played by creaper through the user's audio i
   renders can't hear the synth, so an unprinted part is silent in every measurement and
   in the export.
 - Recording settings and inputs: list_inputs, set_record_settings (guide("record")).
+- The Empress ZOIA (a modular synth and effects pedal) takes patches only from its microSD
+  card, and Program Change and CCs over MIDI. zoia_patch(action="voice", sound=) builds a
+  synth from a sound_design_guide sound, action="design" any other patch; action="card"
+  writes the folder the user imports (Config > Patches from SD), their own exported
+  patches as the base so no slot is lost. Then it plays like any synth on a
+  create_hardware_track pair: add_program_change for the slot and add_midi_cc with every
+  value of its CC snapshot at the part's first bar (the designed sound), then notes; shape the
+  sound with the macro CCs, not new card trips.

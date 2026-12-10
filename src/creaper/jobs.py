@@ -80,7 +80,8 @@ JOBS = {j.name: j for j in (
         "setup_hardware", "scan_hardware", "save_hardware", "list_hardware", "forget_hardware", "test_hardware",
         "midi_panic", "calibrate_hardware_latency", "hardware_profile", "sound_design_guide", "read_hardware_patch",
         "set_hardware_params", "write_hardware_program", "load_hardware_sound", "save_hardware_sound",
-        "audition_hardware", "create_hardware_track", "print_hardware", "list_inputs", "set_record_settings")),
+        "audition_hardware", "create_hardware_track", "print_hardware", "list_inputs", "set_record_settings",
+        "zoia_patch", "add_program_change", "add_midi_cc")),
     Job("vocals", "words in a song or a game: sung, rapped, robot or spoken", (
         "find_samples", "chop_vocal", "place_loop", "write_vocal_melody", "render_vocalvst", "add_vocal_harmony",
         "export_vocal_midi", "add_robot_vocal", "list_speech_voices", "set_default_voice", "add_spoken_lines",

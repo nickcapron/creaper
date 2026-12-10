@@ -3055,6 +3055,7 @@ from . import sound_tools  # noqa: E402,F401  (choosing sounds by audition)
 from . import hardware_setup  # noqa: E402,F401  (is REAPER set up for the synth: checked before each hardware tool)
 from . import hardware_tools  # noqa: E402,F401  (hardware synths on MIDI: scan, map, test, panic)
 from . import hardware_sound_tools  # noqa: E402,F401  (hardware patches, sound design, recording)
+from . import zoia_tools  # noqa: E402,F401  (Empress ZOIA patches: designed, carried on its card, played over MIDI)
 
 
 def run() -> None:
