@@ -53,6 +53,16 @@ VOICE_SOUND = "acid bass"
 SILENT_DBFS = -60.0
 STOP_SHARE = 0.25          # more than this share of probes disagreeing: stop and read the files
 GLIDE_MS = 500.0           # P22's Slew Limiter time
+FM_RATIO = 2 ** 0.5        # P23: the modulator a tritone over the carrier, so no sideband lands on another
+FM_DBS = (-6.0, 0.0, 6.0, 12.0)           # P23's connection strengths into fm_in: zoia_fm builds at 0 to +12 dB
+FM_OPEN = 126              # P23 opens one path at a time to this CC value (127 waits for P03)
+PEDAL_FS = 48000.0         # the ZOIA's own sample rate: its noise is white up to half of it
+HIGH_Q_HZ = 1000.0         # P24's centre
+HIGH_Q_BASE = 2 / 3        # P24's resonance knob with no CC: Q 100; CC 20 adds up to a third (Q 1000 at 127)
+# P24's noise into the filter: its peak (full scale on the twin) times the most a resonance
+# at Q 1000 can gain on any input (4/pi Q, a square wave at the centre) stays under full
+# scale, so the filter cannot pass it whatever its band-pass gain (the plan's section 4).
+HIGH_Q_IN_DB = -64.0
 BACKUP_HASHES = "creaper-sha256.txt"      # the hash list backup() writes beside each copy's files
 
 T_PITCH = {"cents": 5}
@@ -75,7 +85,7 @@ KITCHENS = {
            "comparator", "audio_output"),
 }
 
-PROBE_KEYS = tuple(f"P{i:02d}" for i in range(23)) + tuple(KITCHENS)      # the pass order
+PROBE_KEYS = tuple(f"P{i:02d}" for i in range(25)) + tuple(KITCHENS)      # the pass order
 
 
 class ProbeError(ValueError):
@@ -173,7 +183,7 @@ def _kitchen_spec(key: str) -> dict:
 
 
 def probe_table(channel: int = 1, settle: float = SETTLE_S) -> list[dict]:
-    """The 26 probes in pass order: key, name, description, edits after compiling, events,
+    """The 28 probes in pass order: key, name, description, edits after compiling, events,
     measures and length. Times are seconds from the probe's own Program Change."""
     out: list[dict] = []
     a3, e4, a4 = _hz(zd.pitch_knob(57)), _hz(zd.pitch_knob(64)), _hz(zd.pitch_knob(69))
@@ -526,6 +536,79 @@ def probe_table(channel: int = 1, settle: float = SETTLE_S) -> list[dict]:
         {"id": "step", "type": "oscillator", "options": {"waveform": 0}, "params": {"frequency": {"knob": 0}}}, output],
         "connections": [["keys.note_0", "slew.cv_in"], ["slew.cv_out", "glide.frequency"], ["keys.note_0", "step.frequency"],
                         ["glide.out", "out.in_l", "-12 dB"], ["step.out", "out.in_r", "-12 dB"]]}, r, True)
+
+    # ---- FM index: a sine modulator into the FM inputs of four sine carriers, one
+    # connection strength each; a VCA after each carrier, opened by its own CC, lets one
+    # through at a time (four connections into one fm_in would sum). A3 on L and two
+    # octaves up on R, the modulator a tritone over the carrier on both. The twin takes a
+    # full-scale input to swing the carrier by its own frequency (index 1, zoia_fm's unit)
+    r = _Run(settle)
+    for cc in (21, 22, 23):
+        r.cc(cc, 0)                     # every other path closed, whatever CC state the last probe left
+    notes = (("L", "A3", "D#4"), ("R", "A5", "D#6"))
+    for k, db in enumerate(FM_DBS):
+        if k:
+            r.cc(19 + k, 0)
+        r.cc(20 + k, FM_OPEN)
+        w = r.hold(1.5)
+        for ch, note, _ in notes:
+            fact = f"index, {db:g} dB, {note}"
+            more: dict[str, Any] = {}
+            if ch == "R":
+                more = {"ratio_to": f"P23/index, {db:g} dB, A3", "read_tol_pct": 20, "reads": [
+                    [1.0, "the index holds across the keyboard: the swing follows the carrier's frequency"],
+                    [0.25, "the swing is a fixed number of Hz: two octaves up the index is a quarter (zoia_fm needs key "
+                           "tracking on its index)"]]}
+            r.measure(fact, "fm_index", ch, w, 10 ** (db / 20), {"pct": 10}, "x carrier",
+                      "the FM depth: the index a connection gives (zoia_fm's index scale), per dB, across the keyboard",
+                      carrier=_hz(zd.pitch_knob(zd.note_number(note))), ratio=FM_RATIO, fm_db=db, fm_note=note, **more)
+    mods = []
+    conns = []
+    for ch, note, mod_note in notes:
+        side = "l" if ch == "L" else "r"
+        mods.append(_osc(f"mod_{side}", 0, mod_note))
+        for k, db in enumerate(FM_DBS):
+            mods += [{"id": f"car_{side}{k}", "type": "oscillator", "options": {"waveform": 0, "fm_in": "on"},
+                      "params": {"frequency": note}}, {"id": f"path_{side}{k}", "type": "vca"}]
+            conns += [[f"mod_{side}.out", f"car_{side}{k}.fm_in", f"{db:g} dB"], [f"car_{side}{k}.out", f"path_{side}{k}.in"],
+                      [f"path_{side}{k}.out", f"out.in_{side}", "-12 dB"]]
+    add("P23", {"name": "P23 FM index", "modules": mods + [output], "connections": conns,
+                "macros": [{"name": f"FM {db:g} dB", "cc": 20 + k, "to": [
+                    {"target": f"path_{side}{k}.level", "from": {"knob": 0.0}, "to": {"knob": 1.0}} for side in "lr"]}
+                    for k, db in enumerate(FM_DBS)]}, r, True)
+
+    # ---- SV band-pass past Q 32: noise (very low, see HIGH_Q_IN_DB) through one SV Filter
+    # at 1 kHz, band-pass on L and low-pass on R, a note opening the noise; CC 20 on
+    # resonance. While the noise plays: the band-pass's level against the input (the
+    # input read from the low-pass's pass band). After it stops: the ring, on the low-pass
+    # (gain Q at the centre whether the band-pass is normalised or not), and whether it dies
+    r = _Run(settle)
+    # the level windows hold about ten degrees of freedom of narrow-band noise (2 x its
+    # bandwidth x the time): a reading 6 dB off then comes about once in a hundred
+    for v, noise_s, ring_s, steady_s in ((0, 1.2, 0.6, 0.3), (61, 1.6, 1.0, 0.6), (FM_OPEN, 4.0, 2.0, 1.0)):
+        r.cc(20, v)
+        knob = HIGH_Q_BASE + (1 - HIGH_Q_BASE) * v / 127
+        q = _curve("q1000", knob)
+        n = r.note(noise_s, ring_s)
+        tag = f"Q {q:.0f}"
+        over = 10 * math.log10(q * math.pi * HIGH_Q_HZ / PEDAL_FS)
+        r.measure(f"band-pass over input, {tag}", "bp_gain", "LR", (n[0] + steady_s, n[1]), over, {"db": 6}, "dB",
+                  "whether the SV band-pass is normalised (the twin: gain Q at its centre)", centre=HIGH_Q_HZ,
+                  q=round(q, 2), read_tol=6, reads=[
+                      [round(over, 2), "not normalised: gain Q at the centre, as the twin assumes"],
+                      [round(10 * math.log10(math.pi * HIGH_Q_HZ / (q * PEDAL_FS)), 2), "normalised: gain 1 at the centre"]])
+        ring = (n[1] - LEAD_S, n[1] + ring_s)
+        r.measure(f"ring time, {tag}", "ring", "R", ring, math.log(1000) * q / (math.pi * HIGH_Q_HZ), {"pct": 15}, "s",
+                  "how long an SV Filter at high Q rings on: the time to fall 60 dB after its input stops")
+        r.measure(f"Q from the ring, {tag}", "ring_q", "R", ring, q, T_Q, "Q", "resonance to Q (Q = 1000^knob) past Q 32",
+                  curve="q1000", knob=round(knob, 4))
+        r.measure(f"stable, {tag}", "stable", "R", ring, "stable", T_SAME,
+                  fixes="whether an SV Filter is stable at this Q (its ring dies once the input stops)")
+    burst_probe("P24", "P24 SVF high Q", [{"id": "svf", "type": "sv_filter", "options": {"bandpass_output": "on"},
+                                          "params": {"frequency": f"{HIGH_Q_HZ:g} Hz", "resonance": {"knob": HIGH_Q_BASE}}}],
+                [["gate.out", "svf.in", f"{HIGH_Q_IN_DB:g} dB"], ["svf.bandpass", "out.in_l"], ["svf.lowpass", "out.in_r"]],
+                [{"name": "Reso", "cc": 20, "to": [{"target": "svf.resonance", "from": {"knob": HIGH_Q_BASE},
+                                                    "to": {"knob": 1.0}}]}], r)
 
     # ---- load tests
     for key in KITCHENS:
@@ -1507,6 +1590,127 @@ def glide(x: np.ndarray, fs: float, hi: float = 1000.0, ref: np.ndarray | None =
     return out
 
 
+def fm_index(x: np.ndarray, fs: float, carrier_hz: float, ratio: float, sidebands: int = 8) -> dict | None:
+    """The index of a sine frequency-modulated by a sine at ratio times its frequency, in
+    zoia_fm's units (the peak swing over the carrier's frequency: beta x ratio). Each
+    component's level is read where it should be (|1 + k ratio| x carrier, folded about
+    0 Hz) and Bessel levels |J_k(beta)| fitted to them. A ratio that is not a whole
+    number keeps every component apart. None when no tone stands out."""
+    from scipy.special import jv
+    if len(x) < 1024 or _rms(x) < 1e-7:
+        return None
+    f, spec = _spectrum(x, fs)
+    step = f[1] - f[0]
+    ks, levels, found = [], [], {}
+    for k in range(-sidebands, sidebands + 1):
+        hz = abs(1 + k * ratio) * carrier_hz
+        if not 20 <= hz <= 0.45 * fs:
+            continue
+        lo, hi = int(hz * 0.985 / step), int(hz * 1.015 / step) + 1
+        i = lo + int(np.argmax(spec[lo:hi + 1]))
+        ks.append(k)
+        levels.append(float(spec[i]))
+        found[k] = i * step
+    a = np.array(levels)
+    if a.max() < 30 * float(np.median(spec)):              # 30 dB over the spectrum's middle: a tone, not noise
+        return None
+    a = a / a.max()
+    betas = np.geomspace(0.01, 12.0, 2400)
+    bessel = np.abs(jv(np.array(ks)[:, None], betas[None, :]))
+    fit = a @ bessel
+    i = int(np.argmin(a @ a - fit ** 2 / np.sum(bessel ** 2, axis=0)))
+    model = bessel[:, i] * fit[i] / float(np.sum(bessel[:, i] ** 2))
+    heard = (a > 10 ** (-50 / 20)) & (model > 1e-9)
+    error = float(np.sqrt(np.mean((20 * np.log10(a[heard] / model[heard])) ** 2))) if heard.any() else None
+    level = dict(zip(ks, a))
+    out = {"index": float(betas[i] * ratio), "beta": float(betas[i]), "fit_error_db": error,
+           "carrier_hz": found.get(0)}
+    if level.get(1) and level.get(-1):
+        out["upper_over_lower_db"] = _db(level[1] / level[-1])       # 0 for linear FM; tilted for exponential
+    return out
+
+
+def ring_time(x: np.ndarray, fs: float) -> dict | None:
+    """A resonance ringing on after its input stops: the time to fall 60 dB in seconds,
+    from a line fitted to the level in dB between the last moments it stands 25 dB and
+    45 dB under its top (the lower one at least 10 dB over the window's floor, the upper
+    20 dB over that and no higher than -10 dB). Last moments, and well under the top: noise
+    that drives a resonance can leave it in a dip when it stops, so the ring may start
+    some way under the top, and the steady part before the stop can dip below the start
+    of the decay; the decay itself only falls. The sound is first narrowed
+    to a quarter of an octave either side of its strongest tone, so what stops at once (a
+    low-pass's pass band) does not set the top. Also its pitch and the Q that ring gives
+    (pi f T60 / ln 1000). None when it does not fall far enough to time."""
+    centre = pitch_hz(x, fs, 30.0, 0.4 * fs)
+    if centre is None:
+        return None
+    x = signal.sosfiltfilt(signal.butter(2, [centre / 1.2, centre * 1.2], btype="band", fs=fs, output="sos"), x)
+    env = envelope(x, fs, 5.0)
+    top = float(env.max()) if len(env) else 0.0
+    if top < 1e-7:
+        return None
+    db = 20 * np.log10(np.maximum(env / top, 1e-12))
+    floor = float(np.median(db[-max(int(0.05 * fs), 1):]))
+    low = max(-45.0, floor + 10.0)
+    if low > -20.0:
+        return None
+    a, b = int(np.flatnonzero(db >= min(-10.0, low + 20.0))[-1]), int(np.flatnonzero(db >= low)[-1])
+    if b - a < 16:
+        return None
+    t = np.arange(len(db)) / fs
+    slope = float(np.polyfit(t[a:b], db[a:b], 1)[0])
+    if slope >= 0:
+        return None
+    out = {"ring_s": -60.0 / slope, "fell_db": -floor}
+    hz = pitch_hz(x[a:b], fs, 30.0, 0.45 * fs)
+    if hz:
+        out.update(centre_hz=hz, q=math.pi * hz * out["ring_s"] / math.log(1000))
+    return out
+
+
+def dies_away(x: np.ndarray, fs: float) -> tuple[str | None, dict]:
+    """Whether a sound dies once its input stops: 'stable' (its last 50 ms are 20 dB or
+    more under its top), 'rings on' (they are not: a filter that oscillates by itself),
+    'clipped' (it reaches full scale). None for silence."""
+    env = envelope(x, fs, 5.0)
+    top = float(env.max()) if len(env) else 0.0
+    if top < 1e-7:
+        return None, {}
+    end = _db(float(np.median(env[-max(int(0.05 * fs), 1):])) / top)
+    detail = {"fell_db": round(-end, 1), "peak_db": round(_db(np.max(np.abs(x))), 1)}
+    if np.max(np.abs(x)) >= 0.999:
+        return "clipped", detail
+    return ("stable" if end <= -20.0 else "rings on"), detail
+
+
+def bandpass_level(bp: np.ndarray, lp: np.ndarray, fs: float, centre_hz: float, q: float) -> dict | None:
+    """Noise through one filter's band-pass and low-pass: the band-pass's power against the
+    input's, in dB, the input read from the low-pass's pass band (60-150 Hz, gain 1 a
+    decade under the centre) as white noise up to half the pedal's rate. Gain Q at the
+    centre gives 10 log10(Q pi f0 / 48000); gain 1, the same less 20 log10(Q). Also the
+    centre's gain itself, if the Q is as set, and the band-pass against the low-pass
+    within a third of an octave of the centre (0 dB when both have gain Q there; the
+    same noise drives both, so this one hardly varies from one take to the next)."""
+    if _rms(bp) < 1e-9 or _rms(lp) < 1e-9:
+        return None
+    f, power = signal.welch(lp, fs, nperseg=min(8192, len(lp)))
+    band = (f >= 60) & (f <= 150)
+    if not band.any():
+        return None
+    density = float(np.mean(power[band]))
+    if density <= 0:
+        return None
+    out_power = float(np.mean(np.square(bp)))
+    _, bp_power = signal.welch(bp, fs, nperseg=min(8192, len(bp)))
+    near = (f >= centre_hz / 1.26) & (f <= centre_hz * 1.26)
+    out = {"over_input_db": 10 * math.log10(out_power / (density * PEDAL_FS / 2)),
+           "centre_gain_db": 10 * math.log10(out_power / (density * math.pi * centre_hz / (2 * q))),
+           "input_dbfs": 10 * math.log10(density * PEDAL_FS / 2)}
+    if near.any() and power[near].sum() > 0 and bp_power[near].sum() > 0:
+        out["over_low_pass_at_centre_db"] = 10 * math.log10(float(bp_power[near].sum()) / float(power[near].sum()))
+    return out
+
+
 # what each kind of measure reads from its window: (value, detail). L and R are the window's two channels.
 
 def _m_pitch(x, _o, fs, m):
@@ -1653,6 +1857,30 @@ def _m_glide(x, other, fs, m):
     return (found["glide_ms"], {k: v for k, v in found.items() if k != "glide_ms"}) if found else (None, {})
 
 
+def _m_fm_index(x, _o, fs, m):
+    found = fm_index(x, fs, m["carrier"], m["ratio"])
+    return (found["index"], {k: v for k, v in found.items() if k != "index"}) if found else (None, {})
+
+
+def _m_bp_gain(left, right, fs, m):
+    found = bandpass_level(left, right, fs, m["centre"], m["q"])
+    return (found["over_input_db"], {k: v for k, v in found.items() if k != "over_input_db"}) if found else (None, {})
+
+
+def _m_ring(x, _o, fs, m):
+    found = ring_time(x, fs)
+    return (found["ring_s"], {k: v for k, v in found.items() if k != "ring_s"}) if found else (None, {})
+
+
+def _m_ring_q(x, _o, fs, m):
+    found = ring_time(x, fs)
+    return (found["q"], {k: v for k, v in found.items() if k != "q"}) if found and "q" in found else (None, {})
+
+
+def _m_stable(x, _o, fs, m):
+    return dies_away(x, fs)
+
+
 def _m_sound(left, right, fs, m):
     both = np.stack([left, right], axis=1)
     peak = float(np.max(np.abs(both))) if both.size else 0.0
@@ -1670,6 +1898,7 @@ _MEASURES: dict[str, Callable] = {
     "decay_to_sustain": _m_decay_to_sustain, "sustain": _m_sustain, "rate": _m_rate, "corner": _m_corner, "slope": _m_slope,
     "shape": _m_shape, "q": _m_q, "peak_db": _m_peak_db, "delay": _m_delay, "echo_step": _m_echo_step, "rt60": _m_rt60,
     "direct_tail": _m_direct_tail, "onset_gap": _m_onset_gap, "interval": _m_interval, "glide": _m_glide, "sound": _m_sound,
+    "fm_index": _m_fm_index, "bp_gain": _m_bp_gain, "ring": _m_ring, "ring_q": _m_ring_q, "stable": _m_stable,
 }
 
 
@@ -1728,7 +1957,7 @@ def analyze(audio: np.ndarray, fs: float, manifest: dict, offset_s: float = 0.0,
             a, b = int(round((offset_s + p["start_s"] + m["t0"]) * fs)), int(round((offset_s + p["start_s"] + m["t1"]) * fs))
             row: dict[str, Any] = {"probe": p["key"], "fact": m["fact"], "channel": m["ch"], "predicted": m["predicted"],
                                    "measured": None, "unit": m["unit"], "ok": None, "fixes": m["fixes"]}
-            for extra in ("curve", "knob", "option"):
+            for extra in ("curve", "knob", "option", "fm_db", "fm_note"):
                 if extra in m:
                     row[extra] = m[extra]
             rows.append(row)
@@ -1835,4 +2064,35 @@ def proposals(rows: list[dict]) -> dict:
                        "edit": ("confirmed for these bytes: mark the option verified" if same else
                                 "reorder the option's values to the measured order")})
     return {"option_orders": orders, "curve_points": {k: sorted(v, key=lambda p: p["knob"]) for k, v in sorted(curves.items())},
-            "readings": readings, "differs": differs, "confirmed": confirmed}
+            "readings": readings, "differs": differs, "confirmed": confirmed, "fm_index": _fm_summary(rows)}
+
+
+def _fm_summary(rows: list[dict]) -> dict:
+    """P23 as one fact per note: the pedal's index over the twin's (the factor zoia_fm's
+    indexes are off by), and how many dB of connection double the index (6.02 if the FM
+    input is linear); then whether the factor holds two octaves up."""
+    points: dict[str, list[tuple[float, float, float]]] = {}
+    for r in rows:
+        if "fm_db" in r and isinstance(r["measured"], (int, float)) and r["measured"] > 0 and r["predicted"]:
+            points.setdefault(r["fm_note"], []).append((r["fm_db"], r["predicted"], float(r["measured"])))
+    if not points:
+        return {}
+    notes = {}
+    for note, pts in points.items():
+        db = np.array([p[0] for p in pts])
+        over = np.array([p[2] / p[1] for p in pts])
+        row: dict[str, Any] = {"over_twin": round(float(np.exp(np.mean(np.log(over)))), 3),
+                               "points": [{"db": d, "predicted": round(p, 3), "measured": round(m, 3)} for d, p, m in pts]}
+        if len(pts) >= 2:
+            slope = float(np.polyfit(db, np.log2([p[2] for p in pts]), 1)[0])
+            row["db_per_doubling"] = round(1 / slope, 2) if slope > 0 else None
+        notes[note] = row
+    out: dict[str, Any] = {"by_note": notes, "twin_assumes": {"over_twin": 1.0, "db_per_doubling": 6.02}}
+    if len(notes) == 2:
+        low, high = (notes[k]["over_twin"] for k in sorted(notes, key=lambda n: zd.note_number(n)))
+        out["high_over_low"] = round(high / low, 3)
+    factor = notes[min(notes, key=lambda n: zd.note_number(n))]["over_twin"]
+    out["edit"] = (f"zoia_fm: the pedal's index is {factor:g} x the twin's: turn each connection into fm_in "
+                   f"{-_db(factor):+.1f} dB (and the twin's FM to match)" if abs(math.log(factor)) > math.log(1.1)
+                   else "zoia_fm's index scale holds (within 10 %)")
+    return out

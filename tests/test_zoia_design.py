@@ -229,6 +229,10 @@ def test_write_bank_never_deletes_or_writes_into_an_existing_folder(tmp_path):
 
 @pytest.mark.parametrize("sound", sorted(sound_design.SOUNDS))
 def test_every_blueprint_becomes_a_loadable_voice(sound):
+    if sound_design.SOUNDS[sound]["blueprint"].get("osc_mod") == "sync":       # 'sync lead': no hard sync on the ZOIA
+        with pytest.raises(zd.DesignError, match="no hard sync"):
+            zv.design_voice(sound_design.SOUNDS[sound]["blueprint"], sound.title())
+        return
     patch, report, notes = zv.design_voice(sound_design.SOUNDS[sound]["blueprint"], sound.title())
     data = zoia.build(patch)
     assert zoia.build(zoia.parse(data)) == data

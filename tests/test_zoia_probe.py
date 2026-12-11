@@ -58,7 +58,7 @@ def put(buffer, at_s, x, gain=1.0):
 
 def test_the_batch_compiles_clean_and_every_file_is_a_whole_patch():
     table, copies = zp.compile_batch(channel=3)
-    assert [r["key"] for r in table] == [f"P{i:02d}" for i in range(23)] + ["K1", "K2", "K3"] == list(zp.PROBE_KEYS)
+    assert [r["key"] for r in table] == [f"P{i:02d}" for i in range(25)] + ["K1", "K2", "K3"] == list(zp.PROBE_KEYS)
     assert [c["key"] for c in copies] == ["V0", "V1", "V2", "V3"]
     for row in table + copies:
         assert row["warnings"] == [], row["name"]
@@ -177,25 +177,26 @@ def test_build_writes_three_checked_folders_and_keeps_the_users_patches(tmp_path
     before = backed_up(tmp_path / "backup")
     card = tmp_path / "card"
     card.mkdir()
-    built = zp.build_bank(tmp_path / "backup", card, first_slot=34, boot_slot=5, channel=2)
+    built = zp.build_bank(tmp_path / "backup", card, first_slot=32, boot_slot=5, channel=2)
     assert hashes(tmp_path / "backup") == before                      # the backup is only read
     manifest = built["manifest"]
-    assert [p["slot"] for p in manifest["probes"]] == list(range(34, 60))
+    assert [p["slot"] for p in manifest["probes"]] == list(range(32, 60))
     assert [v["slot"] for v in manifest["voices"]] == [60, 61, 62, 63]
-    assert built["checked"] == {"files_in_bank": 64, "slots_replaced": 30, "user_files_identical_to_backup": 34,
+    assert built["checked"] == {"files_in_bank": 64, "slots_replaced": 32, "user_files_identical_to_backup": 32,
                                 "slot_0_and_start_patch_untouched": True}
     probes, clear, restore = card / "cr_probes", card / "cr_cleartest", card / "cr_restore"
     assert hashes(restore) == before
     bank = hashes(probes)
-    assert len(bank) == 64 and all(bank[name] == h for name, h in before.items() if int(name[:3]) < 34)
-    assert (probes / "034_zoia_P00_Level.bin").exists() and (probes / "063_zoia_Acid_Bass_W3.bin").exists()
-    assert (probes / "056_zoia_P22_Glide.bin").exists()
+    assert len(bank) == 64 and all(bank[name] == h for name, h in before.items() if int(name[:3]) < 32)
+    assert (probes / "032_zoia_P00_Level.bin").exists() and (probes / "063_zoia_Acid_Bass_W3.bin").exists()
+    assert (probes / "054_zoia_P22_Glide.bin").exists()
+    assert (probes / "055_zoia_P23_FM_index.bin").exists() and (probes / "056_zoia_P24_SVF_high_Q.bin").exists()
     assert json.loads((probes / "creaper.json").read_text())["boot_slot"] == 5
     assert all(p["sha256"] == hashlib.sha256((probes / zoia.file_name(p["slot"], p["name"])).read_bytes()).hexdigest()
                for p in manifest["probes"] + manifest["voices"])
     names = sorted(f.name for f in clear.glob("*.bin"))
-    assert len(names) == 63 and not any(n.startswith("034_") for n in names)
-    assert (clear / "035_zoia_P02_Wave_2-3.bin").read_bytes() == (probes / "036_zoia_P02_Wave_2-3.bin").read_bytes()
+    assert len(names) == 63 and not any(n.startswith("032_") for n in names)
+    assert (clear / "033_zoia_P02_Wave_2-3.bin").read_bytes() == (probes / "034_zoia_P02_Wave_2-3.bin").read_bytes()
     assert 200 < built["pass_seconds"] < 260 and 35 < built["smoke_seconds"] < 45
     assert sorted(f.name for f in card.iterdir()) == ["cr_cleartest", "cr_probes", "cr_restore"]   # nothing half-made
 
@@ -205,9 +206,9 @@ def test_build_refuses_what_could_lose_a_patch(tmp_path):
     card = tmp_path / "card"
     card.mkdir()
     with pytest.raises(zp.ProbeError, match="40 .Mine 40. hold patches"):
-        zp.build_bank(tmp_path / "backup", card, 34, 5)
+        zp.build_bank(tmp_path / "backup", card, 32, 5)
     with pytest.raises(zp.ProbeError, match="starts on"):
-        zp.build_bank(tmp_path / "backup", card, 34, 44)
+        zp.build_bank(tmp_path / "backup", card, 32, 44)
     with pytest.raises(zp.ProbeError, match="within 1-63"):
         zp.build_bank(tmp_path / "backup", card, 35, 5)
     with pytest.raises(zp.ProbeError, match="within 1-63"):
@@ -215,11 +216,11 @@ def test_build_refuses_what_could_lose_a_patch(tmp_path):
     with pytest.raises(zp.ProbeError, match="not a folder"):
         zp.build_bank(tmp_path / "nowhere", card, 35, 5)
     assert not list(card.iterdir())                                   # every refusal came before any write
-    built = zp.build_bank(tmp_path / "backup", card, 37, 5, voices=1, replace_used=True)
-    assert built["replaces"]["40"].replace("_", " ") == "Mine 40" and built["checked"]["slots_replaced"] == 27
+    built = zp.build_bank(tmp_path / "backup", card, 35, 5, voices=1, replace_used=True)
+    assert built["replaces"]["40"].replace("_", " ") == "Mine 40" and built["checked"]["slots_replaced"] == 29
     with pytest.raises(zp.ProbeError, match="already exists"):
-        zp.build_bank(tmp_path / "backup", card, 37, 5, voices=1, replace_used=True)
-    again = zp.build_bank(tmp_path / "backup", card, 37, 5, voices=1, replace_used=True, prefix="cr2")
+        zp.build_bank(tmp_path / "backup", card, 35, 5, voices=1, replace_used=True)
+    again = zp.build_bank(tmp_path / "backup", card, 35, 5, voices=1, replace_used=True, prefix="cr2")
     assert again["folders"]["probes"].endswith("cr2_probes")
 
 
@@ -227,9 +228,9 @@ def test_a_bank_that_differs_from_the_backup_is_caught(tmp_path):
     backed_up(tmp_path / "backup")
     card = tmp_path / "card"
     card.mkdir()
-    zp.build_bank(tmp_path / "backup", card, 34, 5)
+    zp.build_bank(tmp_path / "backup", card, 32, 5)
     table, copies = zp.compile_batch()
-    expected = {34 + i: zoia.build(r["patch"]) for i, r in enumerate(table + copies)}
+    expected = {32 + i: zoia.build(r["patch"]) for i, r in enumerate(table + copies)}
     assert zp.verify_bank(card / "cr_probes", tmp_path / "backup", expected, protected={0, 5}) == []
     next((card / "cr_probes").glob("012_*")).write_bytes(zoia.build(zoia.Patch()))
     next((card / "cr_probes").glob("040_*")).unlink()
@@ -315,12 +316,12 @@ def pedal_export(card, out):
 def test_compare_export_passes_a_re_export_that_matches(tmp_path):
     backed_up(tmp_path / "backup")
     (tmp_path / "card").mkdir()
-    manifest = zp.build_bank(tmp_path / "backup", tmp_path / "card", 34, 5)["manifest"]
+    manifest = zp.build_bank(tmp_path / "backup", tmp_path / "card", 32, 5)["manifest"]
     pedal_export(tmp_path / "card", tmp_path / "after")
     for written in (None, tmp_path / "card" / "cr_probes"):
         found = zp.compare_export(tmp_path / "backup", tmp_path / "after", manifest, written=written)
-        assert found["user_slots_ok"] and found["user_slots_same"] == 34 and found["user_slots_changed"] == []
-        assert all(p["same"] for p in found["probe_slots"]) and len(found["probe_slots"]) == 30
+        assert found["user_slots_ok"] and found["user_slots_same"] == 32 and found["user_slots_changed"] == []
+        assert all(p["same"] for p in found["probe_slots"]) and len(found["probe_slots"]) == 32
         assert found["firmware_rewrites"] == {} and "MIDI CC In" in found["modules_kept_as_written"]
     json.dumps(found)
 
@@ -328,14 +329,14 @@ def test_compare_export_passes_a_re_export_that_matches(tmp_path):
 def test_compare_export_names_a_changed_user_slot_and_what_the_firmware_rewrote(tmp_path):
     backed_up(tmp_path / "backup")
     (tmp_path / "card").mkdir()
-    manifest = zp.build_bank(tmp_path / "backup", tmp_path / "card", 34, 5)["manifest"]
+    manifest = zp.build_bank(tmp_path / "backup", tmp_path / "card", 32, 5)["manifest"]
     after = tmp_path / "after"
     pedal_export(tmp_path / "card", after)
     mine = next(after.glob("012_*"))
     patch = zoia.parse(mine.read_bytes())
     patch.connections[0].strength -= 100                              # the user turned a connection down 1 dB
     mine.write_bytes(zoia.build(patch))
-    p04 = next(after.glob("038_*"))                                   # P04 at 34 + 4
+    p04 = next(after.glob("036_*"))                                   # P04 at 32 + 4
     patch = zoia.parse(p04.read_bytes())
     for m in patch.modules:
         if m.type_id == 21:
@@ -363,33 +364,33 @@ def manifest(tmp_path_factory):
     root = tmp_path_factory.mktemp("zoia")
     backed_up(root / "backup")
     (root / "card").mkdir()
-    return zp.build_bank(root / "backup", root / "card", 34, 5, channel=2)["manifest"]
+    return zp.build_bank(root / "backup", root / "card", 32, 5, channel=2)["manifest"]
 
 
 def test_the_pass_ends_on_the_start_patch_and_visits_p00_from_p03(manifest):
     line = zp.timeline(manifest)
     programs = [e for e in line["events"] if e["kind"] == "program"]
-    assert programs[-1]["slot"] == 5 and programs[0] == {"t": 0.0, "kind": "program", "slot": 34}
+    assert programs[-1]["slot"] == 5 and programs[0] == {"t": 0.0, "kind": "program", "slot": 32}
     p03 = next(p for p in line["probes"] if p["key"] == "P03")
     inside = [e["slot"] for e in programs if p03["start_s"] <= e["t"] < p03["end_s"]]
-    assert inside == [37, 34, 37, 34, 37]
+    assert inside == [35, 32, 35, 32, 35]
     assert all(a["end_s"] == b["start_s"] for a, b in zip(line["probes"], line["probes"][1:]))
     assert [e["t"] for e in line["events"]] == sorted(e["t"] for e in line["events"])
 
 
 def test_the_score_is_one_items_worth_of_midi(manifest):
     s = zp.score(manifest, bpm=120)
-    assert s["channel"] == 2 and len(s["regions"]) == 26 and s["regions"][0]["name"] == "P00 Level"
-    assert s["cc_events"][0] == {"position": 0.0, "cc": "program", "value": 34}
+    assert s["channel"] == 2 and len(s["regions"]) == 28 and s["regions"][0]["name"] == "P00 Level"
+    assert s["cc_events"][0] == {"position": 0.0, "cc": "program", "value": 32}
     assert s["cc_events"][-1]["cc"] == "program" and s["cc_events"][-1]["value"] == 5
     assert all(n["velocity"] == 100 and n["channel"] == 2 for n in s["notes"])
     assert {n["pitch"] for n in s["notes"]} == {60, 45, 57}                # middle C, and P22's A2 and A3
     assert s["length_qn"] == pytest.approx(s["length_s"] * 2)
     assert zp.score(manifest, bpm=60)["length_qn"] == pytest.approx(s["length_s"])
-    assert zp.score(manifest, program_offset=1)["cc_events"][0]["value"] == 35
+    assert zp.score(manifest, program_offset=1)["cc_events"][0]["value"] == 33
     smoke = zp.score(manifest, smoke=True)
-    assert len(smoke["notes"]) == 26 and len(smoke["regions"]) == 27 and smoke["length_s"] == pytest.approx(41.0)
-    assert [e["value"] for e in smoke["cc_events"]] == list(range(34, 60)) + [34, 5]
+    assert len(smoke["notes"]) == 28 and len(smoke["regions"]) == 29 and smoke["length_s"] == pytest.approx(44.0)
+    assert [e["value"] for e in smoke["cc_events"]] == list(range(32, 60)) + [32, 5]
 
 
 def test_select_messages_are_program_change_then_ccs():
@@ -616,6 +617,87 @@ def test_the_glide_probe_on_the_twin_reads_one_of_its_two_outcomes():
     assert found["detail"]["octaves"] == pytest.approx(1.0, abs=0.01)
 
 
+def fm_tone(carrier, ratio, index, seconds=1.5, amp=0.25):
+    """A sine whose frequency swings by index x its own (the twin's FM: index 1 at full scale)."""
+    t = np.arange(int(seconds * FS)) / FS
+    return amp * np.sin(2 * np.pi * np.cumsum(carrier * (1 + index * np.sin(2 * np.pi * carrier * ratio * t))) / FS)
+
+
+@pytest.mark.parametrize("index", [0.5, 2.0, 4.0])
+def test_a_made_fm_signal_reads_its_index(index):
+    for carrier in (220.0, 880.0):
+        found = zp.fm_index(fm_tone(carrier, zp.FM_RATIO, index), FS, carrier, zp.FM_RATIO)
+        assert found["index"] == pytest.approx(index, rel=0.02) and found["fit_error_db"] < 0.5
+        assert found["carrier_hz"] == pytest.approx(carrier, rel=0.002) and abs(found["upper_over_lower_db"]) < 0.5
+    assert zp.fm_index(noise(1.5, amp=1e-5), FS, 220.0, zp.FM_RATIO) is None          # no tone: no index
+
+
+def test_a_ring_of_half_a_second_reads_half_a_second():
+    t = np.arange(int(1.0 * FS)) / FS
+    ring = np.sin(2 * np.pi * 1000 * t) * np.where(t < 0.05, 1.0, 10 ** (-3 * (t - 0.05) / 0.5)) * 0.01
+    ring[:int(0.05 * FS)] += noise(0.05, seed=4, amp=0.004)          # the noise that drove it, up to the stop
+    found = zp.ring_time(ring, FS)
+    assert found["ring_s"] == pytest.approx(0.5, rel=0.03) and found["centre_hz"] == pytest.approx(1000, rel=0.002)
+    assert found["q"] == pytest.approx(math.pi * 1000 * 0.5 / math.log(1000), rel=0.03)
+    assert zp.dies_away(ring, FS)[0] == "stable"
+    assert zp.dies_away(tone(1000, 1.0, 0.01), FS)[0] == "rings on" and zp.ring_time(tone(1000, 1.0, 0.01), FS) is None
+    assert zp.dies_away(tone(1000, 1.0, 1.0), FS)[0] == "clipped" and zp.dies_away(np.zeros(FS), FS)[0] is None
+
+
+def on_the_twin(key, seed=0):
+    """A probe rendered on the twin, its MIDI as the pass sends it, and analysed alone."""
+    from creaper import zoia_twin
+    table, _ = zp.compile_batch(voices=1)
+    row = next(r for r in table if r["key"] == key)
+    notes = [(e.get("pitch", zp.NOTE), zp.VELOCITY, e["t"], e["length"]) for e in row["events"] if e["kind"] == "note"]
+    ccs = [(None, e["cc"], e["value"], e["t"]) for e in row["events"] if e["kind"] == "cc"]
+    audio, report = zoia_twin.render(row["patch"], notes=notes, ccs=ccs, seconds=row["length_s"] + 0.5, seed=seed, clip=False)
+    manifest = {"midi_channel": 1, "boot_slot": 5, "probes": [{"key": key, "name": row["name"], "slot": 40, "drone": row["drone"],
+                "length_s": row["length_s"], "events": row["events"], "measures": row["measures"]}]}
+    return row, zp.analyze(audio, zoia_twin.FS, manifest), report
+
+
+def test_the_fm_probe_on_the_twin_reads_the_twins_own_index():
+    row, found, report = on_the_twin("P23")
+    assert row["warnings"] == [] and row["cpu"] < 70 and report.over_full_scale == []
+    assert len(found["rows"]) == 8 and all(r["ok"] for r in found["rows"]), [r for r in found["rows"] if not r["ok"]]
+    assert all(r["reading"].startswith("the index holds") for r in found["rows"] if r["channel"] == "R")
+    fm = found["proposals"]["fm_index"]
+    for note in ("A3", "A5"):
+        assert fm["by_note"][note]["over_twin"] == pytest.approx(1.0, abs=0.02)
+        assert fm["by_note"][note]["db_per_doubling"] == pytest.approx(6.02, abs=0.1)
+    assert fm["high_over_low"] == pytest.approx(1.0, abs=0.02) and fm["edit"].startswith("zoia_fm's index scale holds")
+
+
+def test_the_high_q_probe_on_the_twin_rings_as_its_q_says_and_reads_not_normalised():
+    row, found, report = on_the_twin("P24")
+    assert row["warnings"] == [] and report.over_full_scale == [] and report.peak_dbfs < -40
+    assert all(r["ok"] for r in found["rows"]), [r for r in found["rows"] if not r["ok"]]
+    rings = [r["measured"] for r in found["rows"] if r["fact"].startswith("ring time")]
+    assert rings == pytest.approx([0.22, 0.665, 2.16], rel=0.03)        # ln 1000 x Q / (pi x 1 kHz), Q 100, 302, 982
+    assert all(r["reading"].startswith("not normalised") for r in found["rows"] if r["fact"].startswith("band-pass"))
+    assert [p["knob"] for p in found["proposals"]["curve_points"]["q1000"]] == pytest.approx([0.6667, 0.8268, 0.9974], abs=1e-4)
+
+
+def test_the_high_q_noise_cannot_pass_full_scale_at_q_1000():
+    from creaper import zoia_twin
+    assert 10 ** (zp.HIGH_Q_IN_DB / 20) * 1000 * 4 / math.pi < 1                # noise peak x the most Q 1000 can gain
+    # the worst input of that peak: a full-scale square wave at the centre, with the resonance at its top
+    patch, _ = zd.compile_patch({"name": "Worst", "modules": [
+        {"id": "sq", "type": "oscillator", "options": {"waveform": 1}, "params": {"frequency": f"{zp.HIGH_Q_HZ:g} Hz"}},
+        {"id": "svf", "type": "sv_filter", "options": {"bandpass_output": "on"},
+         "params": {"frequency": f"{zp.HIGH_Q_HZ:g} Hz", "resonance": {"knob": 1.0}}}, {"id": "out", "type": "audio_output"}],
+        "connections": [["sq.out", "svf.in", f"{zp.HIGH_Q_IN_DB:g} dB"], ["svf.bandpass", "out.in_l"], ["svf.lowpass", "out.in_r"]]})
+    audio, report = zoia_twin.render(patch, seconds=12.0, clip=False)
+    assert report.over_full_scale == [] and -6 < report.peak_dbfs < 0
+    # and in the smoke pass (one short note, no CC: Q 100) it is loud enough to count as sound
+    table, _ = zp.compile_batch(voices=1)
+    p24 = next(r for r in table if r["key"] == "P24")["patch"]
+    audio, _ = zoia_twin.render(p24, notes=[(zp.NOTE, zp.VELOCITY, zp.SMOKE_NOTE_AT_S, zp.SMOKE_NOTE_S)], seconds=zp.SMOKE_SLOT_S)
+    window = audio[int(zp.SMOKE_NOTE_AT_S * FS):]
+    assert zp._m_sound(window[:, 0], window[:, 1], FS, {})[0] == "sound"
+
+
 def test_tolerances():
     assert zp.agrees(220.0, 220.5, zp.T_PITCH) and not zp.agrees(220.0, 221.0, zp.T_PITCH)
     assert zp.agrees(6.7, 8.5, zp.T_TIME) and not zp.agrees(292.0, 330.0, zp.T_TIME)       # 2 ms floor, then 10 %
@@ -802,14 +884,14 @@ def test_a_refused_select_sends_nothing(rig, monkeypatch):
 def test_score_writes_one_item_its_events_and_a_region_per_probe(rig):
     out = rig.zt.zoia_probe(action="score", track="ZOIA MIDI")
     kinds = [c[0] for c in rig.calls]
-    assert kinds[:4] == ["get_tempo_map", "create_midi_item", "add_midi_cc", "add_midi_notes"] and kinds[4:] == ["add_marker"] * 26
+    assert kinds[:4] == ["get_tempo_map", "create_midi_item", "add_midi_cc", "add_midi_notes"] and kinds[4:] == ["add_marker"] * 28
     item = rig.calls[1][1]
     assert item["track"] == "ZOIA MIDI" and item["start_bar"] == 1 and item["length_qn"] == pytest.approx(out["seconds"] * 2)
-    assert rig.calls[2][1]["channel"] == 2 and rig.calls[2][1]["events"][0] == {"position": 0.0, "cc": "program", "value": 34}
+    assert rig.calls[2][1]["channel"] == 2 and rig.calls[2][1]["events"][0] == {"position": 0.0, "cc": "program", "value": 32}
     assert rig.calls[4][1] == {"name": "P00 Level", "start_seconds": 2.0, "end_seconds": 5.0}
-    assert out["ends_on_slot"] == 5 and out["regions"] == 26
+    assert out["ends_on_slot"] == 5 and out["regions"] == 28
     rig.calls.clear()
-    assert rig.zt.zoia_probe(action="score", track=1, smoke=True)["seconds"] == pytest.approx(41.0)
+    assert rig.zt.zoia_probe(action="score", track=1, smoke=True)["seconds"] == pytest.approx(44.0)
     rig.state["changes"] = [{"position": {"seconds": 0.0}}, {"position": {"seconds": 8.0}}]
     with pytest.raises(Exception, match="one tempo"):
         rig.zt.zoia_probe(action="score", track=1)
@@ -820,11 +902,11 @@ def test_build_asks_first_names_what_it_replaces_and_keeps_the_manifest(rig):
     backed_up(backup, used=(0, 5, 41))
     card.mkdir()
     with pytest.raises(Exception, match="hold patches"):
-        rig.zt.zoia_probe(action="build", path=str(backup), dest=str(card), first_slot=34, boot_slot=5)
+        rig.zt.zoia_probe(action="build", path=str(backup), dest=str(card), first_slot=32, boot_slot=5)
     assert "replacing 41: Mine 41" in rig.asked[-1] and not list(card.iterdir())
     out = rig.zt.zoia_probe(action="build", path=str(backup), dest=str(card), first_slot=6, boot_slot=5, midi_channel=4)
-    assert "slots 6-35" in rig.asked[-1] and "(empty now)" in rig.asked[-1]
-    assert out["slots"]["P00"] == 6 and out["slots"]["V3"] == 35 and "manifest" not in out["checked"]
+    assert "slots 6-37" in rig.asked[-1] and "(empty now)" in rig.asked[-1]
+    assert out["slots"]["P00"] == 6 and out["slots"]["V3"] == 37 and "manifest" not in out["checked"]
     kept = json.loads((rig.tmp / "probes" / "manifest.json").read_text())
     assert kept["midi_channel"] == 4 and kept["first_slot"] == 6
     with pytest.raises(Exception, match="starts on"):
@@ -838,6 +920,6 @@ def test_analyze_reads_the_printed_file_and_plan_lists_the_table(rig, manifest):
     assert all(r["ok"] is False or r.get("reading") or r.get("problem") for r in found["rows"])
     assert any(r["probe"] == "P05" and "64 samples" in (r.get("reading") or "") for r in found["rows"])
     plan = rig.zt.zoia_probe(action="plan")
-    assert len(plan["probes"]) == 26 and plan["slots_needed"] == 30 and 200 < plan["pass_seconds"] < 260
+    assert len(plan["probes"]) == 28 and plan["slots_needed"] == 32 and 200 < plan["pass_seconds"] < 260
     with pytest.raises(Exception, match="analyze needs path"):
         rig.zt.zoia_probe(action="analyze", path=str(rig.tmp / "nothing.wav"))

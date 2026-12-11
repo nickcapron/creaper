@@ -237,6 +237,10 @@ def test_notes_are_shared_out_over_the_outputs_and_the_extra_one_steals_the_olde
 @pytest.mark.parametrize("sound", sorted(sound_design.SOUNDS))
 def test_every_blueprint_renders(sound):
     notes = [("C3", 100, 0.0, 0.25), ("E3", 90, 0.15, 0.25), ("G2", 110, 0.4, 0.2)]
+    if sound_design.SOUNDS[sound]["blueprint"].get("osc_mod") == "sync":       # 'sync lead': no hard sync on the ZOIA
+        with pytest.raises(zd.DesignError, match="no hard sync"):
+            zt.render_voice(sound, notes, tail=0.3)
+        return
     audio, report, voice = zt.render_voice(sound, notes, tail=0.3)
     assert audio.shape == (round(report.seconds * FS), 2) and np.isfinite(audio).all()
     assert report.cpu_seconds < 10
