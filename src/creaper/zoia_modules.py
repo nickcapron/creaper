@@ -90,6 +90,8 @@ CURVES: dict[str, Curve] = {
                   lambda k: min(27.5 * 2 ** (10 * k), FREQ_TOP)),
     # filter resonance: Q = 1000^k (Empress: "1000^CV")
     "q1000": Curve("Q", lambda q: math.log(q) / math.log(1000.0) if q > 0 else -math.inf, lambda k: 1000.0 ** k),
+    # Multi Filter Q: 0.1 x 1000^k, 0.1 to 100 (Module Index; the default 0.33 is about Q 1)
+    "q01": Curve("Q", lambda q: math.log(q / 0.1) / math.log(1000.0) if q > 0 else -math.inf, lambda k: 0.1 * 1000.0 ** k),
     # envelope and lag times: 1.33 ms to 60 s, exponential (display read at five points; within ~4 %)
     "time60": _exp_curve("ms", 1.33, 60000.0),
     # VCA level, feedback: linear amplitude; 0 = silence, 1 = 0 dB
@@ -308,7 +310,7 @@ _LIST: list[ModuleType] = [
     ModuleType("multi_filter", 24, "Multi Filter", 0, 0.8,
                (Option("shape", ("lowpass", "hi shelf", "bell", "highpass", "low shelf", "bandpass"), verified=False),),
                _fixed(_row(0, "in", "audio_in"), _row(1, "gain", "param", "pm40", 0.5, when=lambda o: o[0] in (1, 2, 4)),
-                      _row(2, "frequency", "param", "freq", 0.5), _row(3, "q", "param", "lin01", 0.33),
+                      _row(2, "frequency", "param", "freq", 0.5), _row(3, "q", "param", "q01", 0.33),
                       _row(4, "out", "audio_out")),
                note="Static EQ only: it costs a lot of CPU while it moves. Which of shapes 0/3/5 is low-, high- "
                     "or band-pass is not yet checked on a unit (1, 2, 4 are the ones with gain)."),

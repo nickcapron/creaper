@@ -5,12 +5,15 @@ these tests pin the facts that check established, and the compiler's own rules."
 import itertools
 import math
 import struct
+import time
 
+import numpy as np
 import pytest
 
 from creaper import sound_design, zoia
 from creaper import zoia_design as zd
 from creaper import zoia_modules as zm
+from creaper import zoia_twin as zt
 from creaper import zoia_voice as zv
 
 
@@ -475,16 +478,6 @@ def test_a_pitch_refusal_is_only_for_pitches():
     zd.compile_patch(spec)
 
 
-def test_a_dense_patch_says_when_the_feedback_check_gave_up():
-    n = 8
-    mods = [{"id": "src", "type": "noise"}] + [{"id": f"d{i}", "type": "delay_line"} for i in range(n)] + \
-           [{"id": "out", "type": "audio_output"}]
-    conns = [["src.out", "d0.in"]] + [[f"d{i}.out", f"d{j}.in", "-20 dB"] for i in range(n) for j in range(n) if i != j]
-    conns += [[f"d{i}.out", "out.in_l", "-20 dB"] for i in range(n)]
-    _, report = zd.compile_patch({"name": "Dense", "modules": mods, "connections": conns})
-    assert any("stopped early" in w for w in report.warnings)
-
-
 def test_pan_then_distortion_builds_and_clamps_are_said():
     bp = {"voices": "mono", "osc1": {"wave": "saw", "level": 1.0}, "filter": {"type": "lp12", "cutoff_hz": 800},
           "lfo1": {"shape": "sine", "hz": 100, "to": "pan", "depth": 0.5},
@@ -493,3 +486,193 @@ def test_pan_then_distortion_builds_and_clamps_are_said():
     assert any("lfo1 rate 100 Hz" in line and "highest" in line for line in notes["not_built"])
     with pytest.raises(zd.DesignError, match="sync"):
         zv.voice_spec({**bp, "fx": {"delay": {"sync": "1/7"}}}, "X")
+
+
+# ------------------------------------------------------------------------ backlog 1.2: loops, Q, smoothing, mutations
+
+def _cross_fed(n, cross="-30 dB", pair="3 dB"):
+    """n Delay Lines, each feeding every other at `cross`, d0 and d1 feeding each other at `pair`."""
+    mods = [{"id": "src", "type": "noise"}] + [{"id": f"d{i}", "type": "delay_line"} for i in range(n)] + \
+           [{"id": "out", "type": "audio_output"}]
+    conns = [["src.out", "d0.in"]]
+    conns += [[f"d{i}.out", f"d{j}.in", pair if {i, j} == {0, 1} else cross] for i in range(n) for j in range(n) if i != j]
+    conns += [[f"d{i}.out", "out.in_l", "-30 dB"] for i in range(n)]
+    return {"name": "Tension", "modules": mods, "connections": conns}
+
+
+def _feedback(report):
+    return [w for w in report.warnings if "feedback" in w]
+
+
+@pytest.mark.parametrize("n", [4, 7, 8, 10, 16])
+def test_cross_fed_delay_lines_report_their_loud_pair_at_any_size(n):
+    began = time.perf_counter()
+    _, report = zd.compile_patch(_cross_fed(n))
+    assert time.perf_counter() - began < 1.0
+    assert _feedback(report) == [next(w for w in report.warnings if w.startswith("feedback loop d0 > d1 > d0 at +6.0 dB"))]
+    assert not any("stopped early" in w for w in report.warnings)
+
+
+def _hidden(total_db):
+    """Twelve modules: ten Delay Lines in a chain with quiet returns, and one three-module
+    loop d2 > d5 > d8 > d2 whose connections add to total_db."""
+    mods = [{"id": "src", "type": "noise"}] + [{"id": f"d{i}", "type": "delay_line"} for i in range(10)] + \
+           [{"id": "out", "type": "audio_output"}]
+    conns = [["src.out", "d0.in"]] + [[f"d{i}.out", f"d{i + 1}.in", "-3 dB"] for i in range(9)]
+    conns += [[f"d{i}.out", f"d{i - 3}.in", "-24 dB"] for i in range(3, 10) if (i, i - 3) not in ((5, 2), (8, 5))]
+    conns += [["d2.out", "d5.in", "3 dB"], ["d5.out", "d8.in", "3 dB"], ["d8.out", "d2.in", f"{total_db - 6} dB"]]
+    conns += [[f"d{i}.out", "out.in_l", "-30 dB"] for i in range(10)]
+    assert len(mods) == 12
+    return {"name": "Hidden", "modules": mods, "connections": conns}
+
+
+def test_a_three_module_loop_hidden_among_twelve_is_found_and_a_quiet_one_is_not():
+    _, report = zd.compile_patch(_hidden(1))
+    assert [w.split(" of connections")[0] for w in _feedback(report)] == ["feedback loop d2 > d5 > d8 > d2 at +1.0 dB"]
+    _, report = zd.compile_patch(_hidden(-1))
+    assert not _feedback(report)
+
+
+def test_a_loop_at_exactly_0_db_is_loud_and_a_hundredth_under_is_not():
+    for total, loud in ((0, True), (-0.01, False)):
+        spec = _hidden(0)
+        spec["connections"][-11] = ["d8.out", "d2.in", f"{total - 6} dB"]
+        assert bool(_feedback(zd.compile_patch(spec)[1])) is loud
+
+
+def test_a_loud_loop_behind_a_louder_one_is_found_too():
+    spec = _cross_fed(6, cross="-40 dB", pair="6 dB")
+    loop = (("d2.out", "d3.in"), ("d3.out", "d4.in"), ("d4.out", "d2.in"))     # +1 dB beside the +12 dB pair
+    spec["connections"] = [c for c in spec["connections"] if (c[0], c[1]) not in loop]
+    spec["connections"] += [["d2.out", "d3.in"], ["d3.out", "d4.in", "0.5 dB"], ["d4.out", "d2.in", "0.5 dB"]]
+    loops = [w.split(" of connections")[0] for w in _feedback(zd.compile_patch(spec)[1])]
+    assert loops == ["feedback loop d0 > d1 > d0 at +12.0 dB", "feedback loop d2 > d3 > d4 > d2 at +1.0 dB"]
+
+
+def test_a_tangle_of_loud_loops_names_the_loudest_and_counts_the_rest():
+    _, report = zd.compile_patch(_cross_fed(8, cross="0 dB", pair="1 dB"))
+    loops = _feedback(report)
+    assert len(loops) == zd.LOOP_WARNINGS + 1 and loops[0].startswith("feedback loop d0 > d1 > d0 at +2.0 dB")
+    assert loops[-1].startswith("and ") and "more feedback loops" in loops[-1]
+
+
+def test_resonance_takes_q():
+    spec = _synth()
+    spec["modules"].insert(4, {"id": "f", "type": "sv_filter", "params": {"resonance": "300 Q"}})
+    patch, report = zd.compile_patch(spec)
+    f = zoia.parse(zoia.build(patch)).modules[4]
+    res = zm.module_type("sv_filter").params(tuple(f.options) + (0,) * (8 - len(f.options)))
+    stored = f.params[[b.name for b in res].index("resonance")]
+    assert stored == round(zm.knob("q1000", 300) * zoia.PARAM_MAX)
+    assert report.modules[4]["knobs"]["resonance"] == "300 Q"
+    spec["modules"][4]["params"] = {"frequency": "300 Q"}
+    with pytest.raises(zd.DesignError, match="not Q"):
+        zd.compile_patch(spec)
+
+
+def _swept(smooth, frm=0.1, to=0.9):
+    mac = {"name": "Sweep", "cc": 20, "to": [{"target": "v.value", "from": frm, "to": to}]}
+    if smooth is not None:
+        mac["smooth"] = smooth
+    patch, report = zd.compile_patch({"name": "S", "modules": [{"id": "v", "type": "value"}], "macros": [mac]})
+    _, twin = zt.render(patch, ccs=[(None, 20, 0, 0.0), (None, 20, 127, 0.5), (None, 20, 0, 1.0)], seconds=1.5,
+                        probes=["v.cv_out"])
+    return report, twin.traces["v.cv_out"], zt._block(0.5)
+
+
+def test_a_smoothed_macro_sweeps_end_to_end_and_glides_over_its_time():
+    plain, trace, at = _swept(None)
+    assert trace[at] == pytest.approx(0.9, abs=1e-3)                    # unsmoothed: there in one block
+    report, trace, at = _swept("20 ms")
+    assert report.macros[0]["smooth"] == "20 ms" and set(report.macros[0]) == set(plain.macros[0]) | {"smooth"}
+    assert trace[at - 1] == pytest.approx(0.1, abs=1e-3) and trace[zt._block(0.98)] == pytest.approx(0.9, abs=1e-3)
+    assert trace[-1] == pytest.approx(0.1, abs=1e-3)
+    arrive = int(np.argmax(trace[at:] >= 0.1 + 0.8 * (1 - math.exp(-1)))) * zt.BLOCK_MS     # one time constant
+    assert 20 - 2 * zt.BLOCK_MS <= arrive <= 20 + 2 * zt.BLOCK_MS
+    names = [m["id"] for m in report.modules]
+    assert names == ["v", "cc20", "cc20_smooth"]
+    # downward, through the inverter: the filter comes first, so the inverter sees the glide
+    report, trace, at = _swept(True, 0.9, 0.1)
+    assert report.macros[0]["smooth"] == zd.SMOOTH_DEFAULT
+    assert [c["from"] for c in report.connections] == ["cc20.cv_out", "cc20_smooth.cv_out", "cc20_inv.cv_out"]
+    assert trace[at - 1] == pytest.approx(0.9, abs=1e-3) and trace[zt._block(0.98)] == pytest.approx(0.1, abs=1e-3)
+    assert 0.1 < trace[at + 1] < 0.9
+    with pytest.raises(zd.DesignError, match="smooth"):
+        _swept("20 Hz")
+
+
+# mutation pass (fix review finding 4): each test below fails if its fix is undone
+
+def test_the_voice_itself_starts_its_velocity_multiplier_at_zero():
+    spec, _ = zv.voice_spec(sound_design.SOUNDS["electric piano"]["blueprint"], "EP")
+    vel = [m for m in spec["modules"] if m["type"] == "multiplier"]
+    assert vel and all(m["params"]["in_1"] == {"knob": 0.0} for m in vel)
+
+
+def test_chorus_after_a_pan_takes_both_sides():
+    spec, _, conns = _voice(lfo1={"shape": "sine", "hz": 1, "to": "pan", "depth": 0.5}, fx={"chorus": 0.3})
+    into = sorted(c[1] for c in conns if c[1].startswith("chorus."))
+    assert into == ["chorus.in_l", "chorus.in_r"]
+
+
+def test_dropped_voices_are_reported():
+    _, report, notes = zv.design_voice(sound_design.SOUNDS["sweep pad"]["blueprint"], "Sweep")
+    assert notes["voices"] < zv.POLY_VOICES          # the CPU budget takes one off
+    assert f"{zv.POLY_VOICES} voices would pass the CPU budget: built with {notes['voices']}" in notes["not_built"]
+
+
+def test_macro_names_are_cleaned_for_the_zoias_screen():
+    _, report = zd.compile_patch(_synth(macros=[{"name": "Cut/Res_ever so long a name", "cc": 21,
+                                                 "to": [{"target": "env.attack", "to": "1 s"}]}]))
+    assert report.macros[0]["name"] == "Cut Res ever so"
+
+
+def test_unison_notes_are_listed_once():
+    bp = {"voices": "unison", "unison_cents": 20, "glide_ms": 100000, "osc1": {"wave": "saw", "level": 1.0},
+          "filter": {"type": "lp12", "cutoff_hz": 2000}}
+    _, notes = zv.voice_spec(bp, "U", voices=3)             # each voice's glide is held to 60 s
+    assert [line for line in notes["not_built"] if line.startswith("glide 100000 ms")] == [notes["not_built"][0]]
+
+
+def test_a_card_folder_appears_only_when_whole(tmp_path, monkeypatch):
+    patch, _ = zd.compile_patch(_synth())
+    real, seen = zd.zoia.build, []
+    def build(p):
+        seen.append((tmp_path / "to_zoia").exists())          # mid-write: the folder the ZOIA imports isn't there yet
+        return real(p)
+    monkeypatch.setattr(zd.zoia, "build", build)
+    zd.write_bank(tmp_path / "to_zoia", {5: patch, 6: patch})
+    assert seen == [False, False] and len(list((tmp_path / "to_zoia").iterdir())) == 2
+
+
+def _delays(names, loops):
+    """Delay Lines by name, fed by noise and heard at -30 dB, with loops: [from, to, dB] each."""
+    mods = [{"id": "src", "type": "noise"}] + [{"id": n, "type": "delay_line"} for n in names] + \
+           [{"id": "out", "type": "audio_output"}]
+    conns = [["src.out", f"{names[0]}.in"]] + [[f"{a}.out", f"{b}.in", f"{db} dB"] for a, b, db in loops]
+    conns += [[f"{n}.out", "out.in_l", "-30 dB"] for n in names]
+    return sorted(w.split(" of connections")[0] for w in _feedback(zd.compile_patch({"name": "L", "modules": mods,
+                                                                                     "connections": conns})[1]))
+
+
+def test_two_delay_lines_feeding_each_other_are_a_loop():
+    assert _delays(["a", "b"], [("a", "b", 0), ("b", "a", 0)]) == ["feedback loop a > b > a at +0.0 dB"]
+
+
+def test_a_loop_that_shares_a_connection_with_a_louder_pair_is_found():
+    # a <-> b and c <-> z at +6 dB; a > b > c > a at +1 dB runs over the a > b connection
+    loops = [("a", "b", 3), ("b", "a", 3), ("c", "z", 3), ("z", "c", 3), ("b", "c", -1), ("c", "a", -1)]
+    assert _delays(["a", "b", "c", "z"], loops) == ["feedback loop a > b > a at +6.0 dB",
+                                                    "feedback loop a > b > c > a at +1.0 dB",
+                                                    "feedback loop c > z > c at +6.0 dB"]
+
+
+def test_a_loop_only_louder_loops_reach_is_found_on_the_second_search():
+    # each of a, b, c sits on its own +6 dB three-module loop, so every walk back to it is loudest round
+    # that loop; a > b > c > a at +1 dB shows once those are taken out
+    loops = [("a", "b", 0), ("b", "c", 0), ("c", "a", 1)]
+    for m in "abc":
+        loops += [(m, f"{m}1", 2), (f"{m}1", f"{m}2", 2), (f"{m}2", m, 2)]
+    names = ["a", "b", "c"] + [f"{m}{i}" for m in "abc" for i in (1, 2)]
+    assert _delays(names, loops) == ["feedback loop a > a1 > a2 > a at +6.0 dB", "feedback loop a > b > c > a at +1.0 dB",
+                                     "feedback loop b > b1 > b2 > b at +6.0 dB", "feedback loop c > c1 > c2 > c at +6.0 dB"]

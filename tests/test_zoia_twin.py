@@ -248,11 +248,11 @@ def test_every_blueprint_renders(sound):
 # -------------------------------------------------------------------------- the report
 
 def test_the_report_names_what_is_not_modelled_and_what_is_crude():
-    spec = _synth(extra=[{"id": "crush", "type": "bit_crusher"}, {"id": "verb", "type": "reverb_lite"},
+    spec = _synth(extra=[{"id": "cab", "type": "cabinet_sim"}, {"id": "verb", "type": "reverb_lite"},
                          {"id": "drive", "type": "od_distortion"}],
-                  conns=[["osc.out", "crush.in"], ["crush.out", "drive.in"], ["drive.out", "verb.in_l"]], sound_from="verb.out_l")
+                  conns=[["osc.out", "cab.in_l"], ["cab.out_l", "drive.in"], ["drive.out", "verb.in_l"]], sound_from="verb.out_l")
     audio, report = _play(spec)
-    assert report.unsupported == [{"module": "crush", "type": "Bit Crusher", "does": "passes audio through"}]
+    assert report.unsupported == [{"module": "cab", "type": "Cabinet Sim", "does": "passes audio through"}]
     assert {c["type"] for c in report.crude} == {"Reverb Lite", "OD & Distortion"}
     assert _rms_db(_span(audio, 0.1, 0.5)) > -40                                  # the sound got through all three
     assert any("waveform" in a and "guess" in a for a in report.assumptions)
@@ -286,3 +286,160 @@ def test_oscillators_all_starting_at_phase_0_stack_to_the_highest_peak():
     _, running, _ = zt.render_voice("saw lead", notes, clip=False)
     _, stacked, _ = zt.render_voice("saw lead", notes, clip=False, free_running=False)
     assert stacked.peak_dbfs > running.peak_dbfs + 2
+
+
+# ------------------------------------------------------------------ audio in, effects
+
+def _sine(hz, seconds, amp=0.5):
+    return amp * np.sin(2 * math.pi * hz * np.arange(int(seconds * FS)) / FS)
+
+
+def _effect(module, into="in", out="out", extra=(), conns=()):
+    """Audio Input -> one effect -> Audio Output (the effect's id is 'fx')."""
+    return {"name": "Effect", "modules": [{"id": "inp", "type": "audio_input"}, {"id": "fx", **module},
+                                          {"id": "out", "type": "audio_output"}, *extra],
+            "connections": [["inp.out_l", f"fx.{into}"], [f"fx.{out}", "out.in_l"], [f"fx.{out}", "out.in_r"], *conns]}
+
+
+def _feed(spec, audio_in, **options):
+    patch, _ = zd.compile_patch(spec)
+    return zt.render(patch, audio_in=audio_in, **options)
+
+
+def _band_db(x, lo, hi):
+    s = np.abs(np.fft.rfft(x)) ** 2
+    f = np.fft.rfftfreq(len(x), 1 / FS)
+    return 10 * math.log10(s[(f >= lo) & (f < hi)].mean() + 1e-30)
+
+
+def _off_harmonic_db(x, f0):
+    """The share of the energy more than 5 Hz from every harmonic of f0, in dB."""
+    s = np.abs(np.fft.rfft(x * np.hanning(len(x)))) ** 2
+    f = np.fft.rfftfreq(len(x), 1 / FS)
+    near = np.abs(f - np.round(f / f0) * f0) < 5
+    return 10 * math.log10(s[~near].sum() / s.sum() + 1e-30)
+
+
+def test_a_tone_into_audio_in_comes_out_of_an_input_to_output_patch():
+    spec = {"name": "Thru", "modules": [{"id": "inp", "type": "audio_input"}, {"id": "out", "type": "audio_output"}],
+            "connections": [["inp.out_l", "out.in_l"], ["inp.out_r", "out.in_r"]]}
+    tone = _sine(1000, 0.5)
+    audio, report = _feed(spec, tone, tail=0.25)
+    assert report.seconds == pytest.approx(0.75, abs=0.002)                   # the input plus the tail
+    assert np.abs(audio[:len(tone), 0] - tone).max() < 1e-3 and np.abs(audio[:len(tone), 1] - tone).max() < 1e-3
+    assert np.abs(audio[len(tone):]).max() == 0.0
+    assert any("audio_in" in a for a in report.assumptions) and not report.ignored
+    # a stereo array keeps its sides apart; without audio_in the input is silent and the report says so
+    audio, _ = _feed(spec, np.stack([tone, 0.5 * tone], axis=1))
+    assert _rms_db(audio[:len(tone), 1]) - _rms_db(audio[:len(tone), 0]) == pytest.approx(-6.02, abs=0.05)
+    audio, report = _feed(spec, None, seconds=0.2)
+    assert np.abs(audio).max() == 0.0 and any("audio_in" in i for i in report.ignored)
+    with pytest.raises(ValueError, match="audio_in"):
+        _feed(spec, np.zeros((100, 3)))
+
+
+def test_the_env_followers_cv_rises_under_a_burst_and_falls_within_its_fall_time():
+    burst = np.concatenate([np.zeros(int(0.2 * FS)), _sine(440, 0.3), np.zeros(int(0.5 * FS))])
+    at = lambda s: round(s * FS / zt.BLOCK)        # noqa: E731
+    for scale in ("linear", "log"):
+        spec = {"name": "Follow", "modules": [
+            {"id": "inp", "type": "audio_input"},
+            {"id": "fol", "type": "env_follower", "options": {"rise_fall_time": "on", "output_scale": scale},
+             "params": {"rise": "5 ms", "fall": "100 ms"}},
+            {"id": "out", "type": "audio_output"}],
+            "connections": [["inp.out_l", "fol.in"], ["inp.out_l", "out.in_l"]]}
+        _, report = _feed(spec, burst, probes=["fol.cv_out"])
+        cv = report.traces["fol.cv_out"]
+        top = 0.5 if scale == "linear" else 1 + 20 * math.log10(0.5) / 60      # a 0.5 sine: -6 dB
+        assert cv[at(0.19)] == 0.0
+        assert cv[at(0.23)] == pytest.approx(top, abs=0.01)                    # six rise times in
+        if scale == "linear":
+            assert cv[at(0.6)] < 0.5 * 0.4                                     # one fall time after: under 1/e
+            assert cv[at(0.8)] < 0.5 * 0.06                                    # three: almost gone
+    assert any("Env Follower" in a and "log" in a for a in report.assumptions)
+
+
+@pytest.mark.parametrize("external", [False, True])
+def test_the_ring_modulator_turns_440_hz_with_a_100_hz_carrier_into_340_and_540(external):
+    if external:
+        spec = _effect({"type": "ring_modulator", "options": {"ext_audio_in": "on"}},
+                       extra=[{"id": "car", "type": "oscillator", "options": {"waveform": "sine"}, "params": {"frequency": "100 Hz"}}],
+                       conns=[["car.out", "fx.carrier_in"]])
+    else:
+        spec = _effect({"type": "ring_modulator", "options": {"waveform": "sine"}, "params": {"frequency": "100 Hz"}})
+    audio, report = _feed(spec, _sine(440, 1.0))
+    y = _span(audio, 0.2, 0.9)
+    assert abs(_level_at(y, 340) - _level_at(y, 540)) < 0.5
+    assert _level_at(y, 340) - _level_at(y, 440) > 80                         # no 440 left
+    assert any("Ring Modulator" in a and "Module Index" in a for a in report.assumptions)
+
+
+@pytest.mark.parametrize("shape, low, mid, high", [
+    ("lowpass", 0, 0, "cut"), ("highpass", "cut", 0, 0), ("bandpass", "cut", 0, "cut"),
+    ("bell", 0, 12, 0), ("low shelf", 12, 6, 0), ("hi shelf", 0, 6, 12)])
+def test_each_multi_filter_shape_passes_and_cuts_the_right_bands_of_noise(shape, low, mid, high):
+    noise = np.random.default_rng(1).uniform(-0.1, 0.1, 2 * FS)              # quiet: a +12 dB shelf must not clip
+    params = {"frequency": "1 kHz"}
+    if shape in ("bell", "low shelf", "hi shelf"):
+        params["gain"] = {"knob": 0.65}                                       # +12 dB on the -40..+40 dB knob
+    audio, report = _feed(_effect({"type": "multi_filter", "options": {"shape": shape}, "params": params}), noise)
+    y = audio[:len(noise), 0]
+    for (lo, hi), want in (((60, 200), low), ((900, 1100), mid), ((6000, 12000), high)):
+        change = _band_db(y, lo, hi) - _band_db(noise, lo, hi)
+        if want == "cut":
+            assert change < -12, (lo, hi, change)
+        else:
+            assert change == pytest.approx(want, abs=1.5), (lo, hi, change)
+    assert {c["type"] for c in report.crude} == {"Multi Filter"}
+
+
+def test_the_diffuser_smears_a_click_over_time_and_keeps_its_energy():
+    click = np.zeros(int(0.2 * FS))
+    click[int(0.1 * FS)] = 0.5
+    audio, report = _feed(_effect({"type": "diffuser"}), click, tail=3.0)
+    energy = np.cumsum(audio[:, 0] ** 2)
+    assert 10 * math.log10(energy[-1] / 0.25) == pytest.approx(0.0, abs=3.0)
+    first_ms = energy[int(0.101 * FS)] - energy[int(0.1 * FS) - 1]
+    assert first_ms < 0.2 * energy[-1]                                         # most of it comes later
+    assert (np.searchsorted(energy, 0.9 * energy[-1]) - int(0.1 * FS)) / FS > 0.05   # spread over 50 ms or more
+    assert {c["type"] for c in report.crude} == {"Diffuser"}
+
+
+def test_a_compressor_in_a_delay_loop_at_plus_3_db_holds_it_where_the_bare_loop_runs_away():
+    kick = np.zeros(int(0.1 * FS))
+    kick[:480] = _sine(440, 0.01)
+    base = [{"id": "inp", "type": "audio_input"},
+            {"id": "echo", "type": "delay_line", "options": {"max_time": "1s"}, "params": {"delay_time": "1 ms"}},
+            {"id": "out", "type": "audio_output"}]
+    bare = {"name": "Bare", "modules": base,
+            "connections": [["inp.out_l", "echo.in"], ["echo.out", "echo.in", "+3 dB"], ["echo.out", "out.in_l"]]}
+    _, report = _feed(bare, kick, seconds=10)
+    assert any("ran away" in i for i in report.ignored)
+    held = {"name": "Held", "modules": [*base, {"id": "comp", "type": "compressor"}],
+            "connections": [["inp.out_l", "echo.in"], ["echo.out", "comp.in_l"], ["comp.out_l", "echo.in", "+3 dB"],
+                            ["comp.out_l", "out.in_l"]]}
+    audio, report = _feed(held, kick, seconds=10, clip=False)
+    assert np.isfinite(audio).all() and not any("ran away" in i for i in report.ignored)
+    assert report.peak_dbfs < 0
+    assert _rms_db(audio[-FS:, 0]) > -40                                       # still ringing, held near the threshold
+
+
+@pytest.mark.parametrize("module", [{"type": "bit_crusher", "params": {"crushed_bits": {"knob": 26 / 31}}},
+                                    {"type": "aliaser", "params": {"amount": {"knob": 0.3}}}])
+def test_the_bit_crusher_and_aliaser_add_energy_that_is_not_on_a_harmonic(module):
+    tone = _sine(440, 1.0, 0.8)
+    dry = _off_harmonic_db(tone[int(0.2 * FS):int(0.9 * FS)], 440)
+    audio, report = _feed(_effect(module), tone)
+    wet = _off_harmonic_db(_span(audio, 0.2, 0.9), 440)
+    assert dry < -90 and wet > dry + 40
+    assert not report.unsupported and report.assumptions
+
+
+@pytest.mark.parametrize("semitones", [7, -12, 0])
+def test_the_pitch_shifter_moves_a_440_hz_sine_by_what_its_knob_says(semitones):
+    knob = 0.5 + semitones / 120                                              # the assumed scale: 0.1 an octave
+    audio, report = _feed(_effect({"type": "pitch_shifter", "params": {"pitch_shift": {"knob": knob}}}), _sine(440, 1.0))
+    y = _span(audio, 0.3, 0.9)
+    assert abs(_cents(_pitch(y), 440 * 2 ** (semitones / 12))) < 2
+    assert _rms_db(y) == pytest.approx(_rms_db(_sine(440, 0.6)), abs=5)       # the stand-in's level wanders a little
+    assert any("Pitch Shifter" in a and "0.1 an octave" in a for a in report.assumptions)

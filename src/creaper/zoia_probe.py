@@ -1,11 +1,15 @@
 """The ZOIA's first card session: the probe batch that turns the unverified rows of
 zoia_modules into measured ones (the plan is notes/zoia-first-card-session-plan.md).
 
-Four parts, none of which talks to the pedal or to REAPER:
+Five parts, none of which talks to the pedal or to REAPER:
 
 - the probe table: per probe its description (compiled by zoia_design), the MIDI it is
   sent (program changes, CCs, notes, with times), and what is measured in which window
   on which jack, with the number the catalogue predicts and its tolerance;
+- the card trips: backup() (the user's export copied, hashed, read back, every file
+  through parse and build), saved_words() (what each MIDI CC In module saved) and
+  compare_export() (the re-export after the session: the user's slots unchanged, and
+  what the firmware rewrote in the probes);
 - build_bank(): the three card folders (the full bank, the clear test, the restore
   copy), written through zoia_design.write_bank, checked by hash, with a manifest;
 - timeline() and score(): the manifest's events as one MIDI item's worth of program
@@ -22,6 +26,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import shutil
 import struct
 import tempfile
@@ -47,6 +52,8 @@ LEAD_S = 0.03              # a note's window opens this early: a print shifted a
 VOICE_SOUND = "acid bass"
 SILENT_DBFS = -60.0
 STOP_SHARE = 0.25          # more than this share of probes disagreeing: stop and read the files
+GLIDE_MS = 500.0           # P22's Slew Limiter time
+BACKUP_HASHES = "creaper-sha256.txt"      # the hash list backup() writes beside each copy's files
 
 T_PITCH = {"cents": 5}
 T_TIME = {"pct": 10, "abs": 2}          # ms
@@ -67,6 +74,8 @@ KITCHENS = {
            "quantizer", "bit_modulator", "lfo", "slew_limiter", "value", "midi_notes_in", "midi_clock_in", "random",
            "comparator", "audio_output"),
 }
+
+PROBE_KEYS = tuple(f"P{i:02d}" for i in range(23)) + tuple(KITCHENS)      # the pass order
 
 
 class ProbeError(ValueError):
@@ -112,10 +121,11 @@ class _Run:
         self.events.append({"t": round(self.t, 4), "kind": "cc", "cc": cc, "value": value})
         self.t += CC_GAP_S
 
-    def note(self, length: float, then: float = 0.0) -> tuple[float, float]:
-        """A note now; the clock moves past it and the wait after. Returns its (start, end)."""
+    def note(self, length: float, then: float = 0.0, pitch: int | None = None) -> tuple[float, float]:
+        """A note now (middle C unless pitch, a MIDI note number, says otherwise); the clock
+        moves past it and the wait after. Returns its (start, end)."""
         at = self.t
-        self.events.append({"t": round(at, 4), "kind": "note", "length": length})
+        self.events.append({"t": round(at, 4), "kind": "note", "length": length, **({"pitch": pitch} if pitch is not None else {})})
         self.t += length + then
         return at, at + length
 
@@ -163,7 +173,7 @@ def _kitchen_spec(key: str) -> dict:
 
 
 def probe_table(channel: int = 1, settle: float = SETTLE_S) -> list[dict]:
-    """The 25 probes in pass order: key, name, description, edits after compiling, events,
+    """The 26 probes in pass order: key, name, description, edits after compiling, events,
     measures and length. Times are seconds from the probe's own Program Change."""
     out: list[dict] = []
     a3, e4, a4 = _hz(zd.pitch_knob(57)), _hz(zd.pitch_knob(64)), _hz(zd.pitch_knob(69))
@@ -501,6 +511,22 @@ def probe_table(channel: int = 1, settle: float = SETTLE_S) -> list[dict]:
                 "macros": [{"name": "Shift", "cc": 20, "to": [{"target": "ps.pitch_shift", "from": {"knob": 0.0}, "to": {"knob": 1.0}}]}]},
         r, True)
 
+    # ---- glide: the note's pitch through a Slew Limiter on L, straight to an oscillator on R (when the note arrived)
+    slew = _curve("time60", zm.CURVES["time60"].to_knob(GLIDE_MS))
+    r = _Run(settle)
+    r.note(1.5, 0.0, pitch=45)          # A2: the glide up from where the note CV starts (A0) settles inside it either way
+    n = r.note(1.5, 0.0, pitch=57)      # A3, straight after: no gap, so it does not matter what a released note's CV does
+    r.measure("glide A2 to A3", "glide", "L", (n[0] - 0.25, n[1]), None, None, "ms",
+              "what a Slew Limiter's time means (zoia_twin and zoia_voice's glide assume a full-scale move)", hi=330.0,
+              reads=[[round(0.1 * slew, 2), "the time is for a full-scale move (ten octaves): a one-octave glide takes a tenth of it"],
+                     [round(slew, 2), "the time is per octave"]], read_tol_pct=30)
+    add("P22", {"name": "P22 Glide", "modules": [
+        keys, {"id": "slew", "type": "slew_limiter", "params": {"slew_rate": f"{GLIDE_MS:g} ms"}},
+        {"id": "glide", "type": "oscillator", "options": {"waveform": 0}, "params": {"frequency": {"knob": 0}}},
+        {"id": "step", "type": "oscillator", "options": {"waveform": 0}, "params": {"frequency": {"knob": 0}}}, output],
+        "connections": [["keys.note_0", "slew.cv_in"], ["slew.cv_out", "glide.frequency"], ["keys.note_0", "step.frequency"],
+                        ["glide.out", "out.in_l", "-12 dB"], ["step.out", "out.in_r", "-12 dB"]]}, r, True)
+
     # ---- load tests
     for key in KITCHENS:
         r = _Run(settle)
@@ -559,6 +585,10 @@ def compile_batch(channel: int = 1, voices: int = 4, settle: float = SETTLE_S) -
 
 def sha256(path: Path) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def _bytes_sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
 
 
 def survey(base: str | Path) -> list[dict]:
@@ -634,7 +664,7 @@ def verify_bank(folder: str | Path, base: str | Path, expected: dict[int, bytes]
 def plan_slots(first_slot: int, boot_slot: int, voices: int = 4) -> dict[str, int]:
     """Probe and voice keys to slots, in pass order from first_slot. Never slot 0 or the
     start patch."""
-    keys = [f"P{i:02d}" for i in range(22)] + list(KITCHENS) + [f"V{i}" for i in range(voices)]
+    keys = list(PROBE_KEYS) + [f"V{i}" for i in range(voices)]
     if not 0 <= boot_slot <= 63:
         raise ProbeError(f"boot slot {boot_slot}: the ZOIA has slots 0-63 (the patch it starts on)")
     last = first_slot + len(keys) - 1
@@ -661,6 +691,11 @@ def build_bank(base: str | Path, dest: str | Path, first_slot: int, boot_slot: i
                          f"(a copy of it off the card)")
     if not dest.is_dir():
         raise ProbeError(f"{dest} is not a folder: give the card's root (or a folder on it)")
+    unchecked = backup_problems(base)
+    if unchecked:
+        raise ProbeError(f"{base} is not a checked backup ({unchecked}). Nothing goes to the card before the export is "
+                         f"copied off it and hashed: run backup (zoia_probe action='backup') and give one of its copies "
+                         f"as path")
     slots = plan_slots(first_slot, boot_slot, voices)
     rows = survey(base)
     if all(r["file"] is None for r in rows):
@@ -686,9 +721,11 @@ def build_bank(base: str | Path, dest: str | Path, first_slot: int, boot_slot: i
         "version": 1, "midi_channel": channel, "first_slot": first_slot, "boot_slot": boot_slot, "settle_s": settle,
         "folders": {k: f.name for k, f in folders.items()},
         "probes": [{"key": r["key"], "name": r["name"], "slot": slots[r["key"]], "drone": r["drone"], "length_s": r["length_s"],
-                    "cpu_estimate_percent": r["cpu"], "events": r["events"], "measures": r["measures"]} for r in table],
+                    "cpu_estimate_percent": r["cpu"], "sha256": _bytes_sha256(zoia.build(r["patch"])), "events": r["events"],
+                    "measures": r["measures"]} for r in table],
         "voices": [{"key": c["key"], "name": c["name"], "slot": slots[c["key"]], "waveform_byte": c["waveform_byte"],
-                    "cc_snapshot": c["cc_snapshot"], "macros": c["macros"]} for c in copies],
+                    "cc_snapshot": c["cc_snapshot"], "macros": c["macros"], "sha256": _bytes_sha256(zoia.build(c["patch"]))}
+                   for c in copies],
         "backup_sha256": {str(r["slot"]): r["sha256"] for r in rows if r.get("sha256")},
     }
     protected = {0, boot_slot}
@@ -721,6 +758,287 @@ def build_bank(base: str | Path, dest: str | Path, first_slot: int, boot_slot: i
                         "user_files_identical_to_backup": covered - len(patches), "slot_0_and_start_patch_untouched": True},
             "replaces": wrote["probes"].get("replaces", {}), "pass_seconds": round(timeline(manifest)["length_s"]),
             "smoke_seconds": round(timeline(manifest, smoke=True)["length_s"]), **({"warnings": warnings} if warnings else {})}
+
+
+# ------------------------------------------------------------------- the card trips
+
+def _disk(path: Path) -> int | None:
+    """Which disk a path is on (its nearest existing folder's)."""
+    for p in (path, *path.parents):
+        if p.exists():
+            return os.stat(p).st_dev
+    return None
+
+
+def _name(text: str) -> str:
+    """A name from a file, fit to show: other people's text (zoia_design._label)."""
+    return zd._label(text) if text else ""
+
+
+def backup_problems(folder: str | Path) -> str:
+    """Why folder is not a copy backup() made and checked: '' when it is (its hash list is
+    there and every file still matches it, with nothing added)."""
+    folder = Path(folder)
+    listing = folder / BACKUP_HASHES
+    if not listing.is_file():
+        return f"no {BACKUP_HASHES}"
+    kept = {}
+    for line in listing.read_text(encoding="utf-8").splitlines():
+        digest, _, rel = line.partition("  ")
+        if rel:
+            kept[rel] = digest
+    if not kept:
+        return f"{BACKUP_HASHES} is empty"
+    for rel, digest in kept.items():
+        f = folder / rel
+        if not f.is_file():
+            return f"{_name(rel)} is missing"
+        if sha256(f) != digest:
+            return f"{_name(rel)} no longer matches its hash"
+    extra = [f for f in folder.rglob("*") if f.is_file() and f.relative_to(folder).as_posix() not in kept
+             and f.name != BACKUP_HASHES]
+    return f"{_name(extra[0].name)} was added after the backup" if extra else ""
+
+
+def backup(export: str | Path, copies: str | Path | list) -> dict:
+    """Stage 1, the backup: the folder the ZOIA exported (Config > Patches to SD), copied
+    whole to each folder in copies, with a SHA-256 list (creaper-sha256.txt, in
+    sha256sum's format) written in each and every copy read back against it. Every patch
+    file is checked with zoia.build(zoia.parse(x)) == x. Returns the slot survey, the
+    files that failed the round trip, and zoia.shapes for this firmware's module
+    versions and saved sizes.
+
+    Nothing is ever overwritten or deleted: the export is only read, and each copy must
+    be a new folder, not inside the export; every refusal comes before anything is
+    written. The plan keeps two copies off the card, one of them on another disk: a
+    warning says when these don't."""
+    export = Path(export)
+    if not export.is_dir():
+        raise ProbeError(f"{export} is not a folder: give the folder the ZOIA wrote with Config > Patches to SD")
+    copies = [Path(c) for c in ([copies] if isinstance(copies, (str, Path)) else copies)]
+    if not copies:
+        raise ProbeError("copies: at least one new folder to copy the export into (the plan keeps two, one on another disk)")
+    root, taken = export.resolve(), []
+    for c in copies:
+        full = c.resolve()
+        if full == root or root in full.parents:
+            raise ProbeError(f"{c} is inside the export: a backup goes outside the folder it backs up")
+        if c.exists():
+            raise ProbeError(f"{c} already exists: creaper never writes into an existing folder. Give a new one")
+        if any(full == t or t in full.parents or full in t.parents for t in taken):
+            raise ProbeError(f"{c} and another copy are the same folder or one holds the other: give separate folders")
+        taken.append(full)
+    files = sorted(f for f in export.rglob("*") if f.is_file())
+    listing = {f.relative_to(export).as_posix(): f.read_bytes() for f in files}
+    if BACKUP_HASHES in listing:
+        raise ProbeError(f"the export already holds a {BACKUP_HASHES}: give the folder exactly as the ZOIA wrote it")
+    patches_in = {rel: data for rel, data in listing.items() if rel.lower().endswith(".bin")}
+    if not patches_in:
+        raise ProbeError(f"{export} holds no exported patches (files like 012_zoia_Name.bin)")
+    hashes = {rel: _bytes_sha256(data) for rel, data in listing.items()}
+
+    failed, parsed = [], []
+    for rel, data in patches_in.items():
+        m = zoia.FILE_NAME.match(Path(rel).name)
+        row = {"slot": int(m.group(1)) if m else None, "file": _name(rel)}
+        try:
+            patch = zoia.parse(data)
+        except ValueError as e:
+            failed.append({**row, "error": f"does not read as a patch: {e}"})
+            continue
+        parsed.append(patch)
+        if zoia.build(patch) != data:
+            failed.append({**row, "error": "does not come back byte for byte through creaper's reader and writer"})
+
+    text = "".join(f"{hashes[rel]}  {rel}\n" for rel in sorted(hashes))
+    made = []
+    for c in copies:
+        try:
+            shutil.copytree(export, c)
+            (c / BACKUP_HASHES).write_text(text, encoding="utf-8")
+        except OSError as e:
+            raise ProbeError(f"copying to {c} failed ({e}): what was written is left as it is. Look at it before going "
+                             f"on, and give a new folder") from None
+        made.append(c)
+
+    checked = []
+    for c in made:
+        problems = []
+        kept = {}
+        for line in (c / BACKUP_HASHES).read_text(encoding="utf-8").splitlines():
+            digest, _, rel = line.partition("  ")
+            kept[rel] = digest
+        if kept != hashes:
+            problems.append(f"{BACKUP_HASHES} does not read back as written")
+        for rel, digest in kept.items():
+            f = c / rel
+            if not f.is_file():
+                problems.append(f"{_name(rel)} is missing")
+            elif sha256(f) != digest:
+                problems.append(f"{_name(rel)} differs from the export")
+        extra = [f for f in c.rglob("*") if f.is_file() and f.relative_to(c).as_posix() not in kept and f.name != BACKUP_HASHES]
+        problems += [f"{_name(f.name)} is in the copy and not in the export" for f in extra]
+        checked.append({"folder": str(c), "files": len(kept), "verified": not problems, **({"problems": problems} if problems else {})})
+
+    warnings = []
+    if len(copies) < 2:
+        warnings.append("one copy only: the plan keeps two off the card, one of them on another disk")
+    disks = {_disk(t) for t in taken}
+    if len(copies) >= 2 and len(disks) == 1:
+        warnings.append("every copy is on one disk: the plan keeps one on another disk")
+    if _disk(root) in disks:
+        warnings.append("a copy is on the same disk as the export (the card?): the copies belong off the card")
+    shapes = {str(k): [{**r, "options": [list(o) for o in r["options"]]} for r in rows]
+              for k, rows in zoia.shapes(parsed).items()}
+    survey_rows = [{**r, **({"name": _name(r["name"])} if r.get("name") else {}), **({"file": _name(r["file"])} if r.get("file") else {})}
+                   for r in survey(export)]
+    safe = all(c["verified"] for c in checked) and not failed
+    return {"export": str(export), "files": len(listing), "patch_files": len(patches_in), "hash_list": BACKUP_HASHES,
+            "copies": checked, "round_trip_failed": failed, "survey": survey_rows,
+            "empty_slots": [r["slot"] for r in survey_rows if r["empty"]], "shapes": shapes,
+            **({"warnings": warnings} if warnings else {}), "safe": safe,
+            "next": ("the export is in every copy, hashed, and every patch reads and writes back byte for byte: the bank can be "
+                     "built from a copy" if safe else
+                     "stop: a copy did not verify or a file does not come back byte for byte. Nothing goes to the card "
+                     "until that is understood")}
+
+
+def saved_words(export: str | Path) -> list[dict]:
+    """Every MIDI CC In module in an exported folder, with the word it saved: slot, patch
+    and module names (through zoia_design._label: they are other people's text), its
+    MIDI channel and CC number, and its saved data read as one little-endian 32-bit word,
+    as P04's edits write it. A module whose saved data is not one word shows its bytes
+    and no word."""
+    cc_in = zm.module_type("midi_cc_in")
+    rows = []
+    for slot, f in sorted(_slot_files(Path(export)).items()):
+        try:
+            patch = zoia.parse(f.read_bytes())
+        except ValueError:
+            continue
+        for i, m in enumerate(patch.modules):
+            if m.type_id != cc_in.type_id:
+                continue
+            channel, cc = _option_name("midi_cc_in", "midi_channel", m.options[0]), _option_name("midi_cc_in", "controller", m.options[1])
+            rows.append({"slot": slot, "patch": _name(patch.name), "module": _name(m.name), "index": i,
+                         "midi_channel": int(channel) if channel else None, "cc": int(cc) if cc else m.options[1],
+                         "word": struct.unpack("<I", m.saved)[0] if len(m.saved) == 4 else None,
+                         "saved_hex": m.saved.hex(), "saved_size": m.saved_size})
+    return rows
+
+
+def _module_changes(a: zoia.Module, b: zoia.Module) -> dict:
+    """What differs between a module as written and as saved."""
+    ch: dict[str, Any] = {}
+    for what in ("type_name", "version", "page", "position", "old_color", "saved_size"):
+        if getattr(a, what) != getattr(b, what):
+            ch["type" if what == "type_name" else what] = [getattr(a, what), getattr(b, what)]
+    options = {str(k): [x, y] for k, (x, y) in enumerate(zip(a.options, b.options)) if x != y}
+    if options:
+        ch["options"] = options
+    if len(a.params) != len(b.params):
+        ch["param_count"] = [len(a.params), len(b.params)]
+    knobs = {str(k): [round(x / zoia.PARAM_MAX, 4), round(y / zoia.PARAM_MAX, 4)]
+             for k, (x, y) in enumerate(zip(a.params, b.params)) if x != y}
+    if knobs:
+        ch["knobs"] = knobs
+    if a.saved != b.saved:
+        ch["saved"] = [a.saved.hex(), b.saved.hex()]
+        if len(a.saved) == len(b.saved) == 4:
+            ch["saved_word"] = [struct.unpack("<I", a.saved)[0], struct.unpack("<I", b.saved)[0]]
+    if a.name_raw != b.name_raw:
+        ch["name"] = [_name(a.name), _name(b.name)]
+    return ch
+
+
+def _patch_changes(wrote: bytes, saved: bytes) -> dict:
+    """What the pedal changed in a patch creaper wrote, module by module."""
+    if wrote == saved:
+        return {"same": True}
+    try:
+        a, b = zoia.parse(wrote), zoia.parse(saved)
+    except ValueError as e:
+        return {"same": False, "problem": f"does not read as a patch: {e}"}
+    out: dict[str, Any] = {"same": False, "modules": []}
+    if len(a.modules) != len(b.modules):
+        out["module_count"] = [len(a.modules), len(b.modules)]
+    for i, (ma, mb) in enumerate(zip(a.modules, b.modules)):
+        ch = _module_changes(ma, mb)
+        if ch:
+            out["modules"].append({"index": i, "type": ma.type_name, "name": _name(ma.name), "changes": ch})
+    for what in ("connections", "page_names", "starred", "colors", "extra", "tail", "name_raw"):
+        x, y = getattr(a, what), getattr(b, what)
+        if x != y:
+            out.setdefault("patch", {})[what.replace("_raw", "")] = (
+                {"before": len(x), "after": len(y)} if isinstance(x, list) and isinstance(y, list) else "rewritten")
+    return out
+
+
+def compare_export(before: str | Path, after: str | Path, manifest: dict, written: str | Path | None = None) -> dict:
+    """Stage 6, the way home: the folder the ZOIA exported after the session against the
+    backup from before it. Every user slot (each slot not in the manifest's probes and
+    voices) must hash the same in both: the import and export lost nothing. For each
+    probe and voice slot, what differs module by module between the file creaper wrote
+    and the file the pedal saved (version, options, knob values, saved data, and the
+    patch's connections, stars and colours): what the firmware rewrites.
+
+    written: the bank folder creaper wrote (<prefix>_probes). Left out, the batch is
+    compiled again from the manifest and each file checked against the hash it kept;
+    one that no longer matches (the catalogue changed since) is named and not compared."""
+    before_files, after_files = _slot_files(Path(before)), _slot_files(Path(after))
+    rows = manifest["probes"] + manifest.get("voices", [])
+    probe_slots = {r["slot"]: r for r in rows}
+    if written is not None:
+        files = _slot_files(Path(written))
+        ours = {r["slot"]: files[r["slot"]].read_bytes() for r in rows if r["slot"] in files}
+    else:
+        table, copies = compile_batch(manifest["midi_channel"], max(len(manifest.get("voices", [])), 1),
+                                      manifest.get("settle_s", SETTLE_S))
+        by_key = {r["key"]: zoia.build(r["patch"]) for r in table + copies}
+        ours = {r["slot"]: by_key[r["key"]] for r in rows if r["key"] in by_key
+                and (not r.get("sha256") or _bytes_sha256(by_key[r["key"]]) == r["sha256"])}
+
+    changed, same = [], 0
+    for slot in range(64):
+        if slot in probe_slots:
+            continue
+        a, b = before_files.get(slot), after_files.get(slot)
+        if a is None and b is None:
+            continue
+        if a is None or b is None:
+            changed.append({"slot": slot, "file": _name((a or b).name),
+                            "why": "no file in the re-export" if b is None else "no file in the backup"})
+        elif a.read_bytes() != b.read_bytes():
+            changed.append({"slot": slot, "before": _name(a.name), "after": _name(b.name), "why": "differs from the backup"})
+        else:
+            same += 1
+
+    probes, rewrites = [], {}
+    for slot, r in sorted(probe_slots.items()):
+        row: dict[str, Any] = {"slot": slot, "key": r["key"], "name": r["name"]}
+        if slot not in ours:
+            row["problem"] = ("not in the folder given as written" if written is not None else
+                              "compiles differently from the bank that was written (the catalogue changed since): give "
+                              "written= (the probes folder on the card)")
+        elif slot not in after_files:
+            row["problem"] = "no file in the re-export"
+        else:
+            row.update(_patch_changes(ours[slot], after_files[slot].read_bytes()))
+            if not row.get("problem"):
+                for m in zoia.parse(ours[slot]).modules:
+                    rewrites.setdefault(m.type_name, {"modules": 0, "rewritten": {}})["modules"] += 1
+            for m in row.get("modules", []):
+                tally = rewrites[m["type"]]["rewritten"]
+                for field_ in m["changes"]:
+                    tally[field_] = tally.get(field_, 0) + 1
+        probes.append(row)
+    ok = not changed
+    return {"user_slots_same": same, "user_slots_changed": changed, "user_slots_ok": ok, "probe_slots": probes,
+            "firmware_rewrites": {k: v for k, v in sorted(rewrites.items()) if v["rewritten"]},
+            "modules_kept_as_written": sorted(k for k, v in rewrites.items() if not v["rewritten"]),
+            "next": ("every user slot is as it was backed up: import and export lost nothing" if ok else
+                     f"{len(changed)} user slot(s) differ from the backup: read them before anything else; the restore "
+                     f"folder puts the pedal back as it was")}
 
 
 # -------------------------------------------------------------------- the pass, as MIDI
@@ -785,7 +1103,8 @@ def score(manifest: dict, bpm: float = 120.0, smoke: bool = False, program_offse
         elif e["kind"] == "cc":
             ccs.append({"position": qn(e["t"]), "cc": e["cc"], "value": e["value"]})
         else:
-            notes.append({"start": qn(e["t"]), "length": qn(e["length"]), "pitch": NOTE, "velocity": VELOCITY, "channel": channel})
+            notes.append({"start": qn(e["t"]), "length": qn(e["length"]), "pitch": e.get("pitch", NOTE), "velocity": VELOCITY,
+                          "channel": channel})
     return {"channel": channel, "cc_events": ccs, "notes": notes, "length_s": line["length_s"], "length_qn": qn(line["length_s"]),
             "regions": [{"name": p["name"], "start_s": p["start_s"], "end_s": p["end_s"]} for p in line["probes"]]}
 
@@ -1134,6 +1453,60 @@ def switch_gap(x: np.ndarray, fs: float) -> dict:
             "sound_returns_at_s": back}
 
 
+def pitch_track(x: np.ndarray, fs: float, hi: float) -> tuple[np.ndarray, np.ndarray]:
+    """A tone's pitch cycle by cycle: (times in s, Hz), from its upward zero crossings
+    (placed between samples) after a low-pass at hi that leaves the fundamental. A classic
+    waveform crosses zero upward once a cycle, so one reading per cycle."""
+    if len(x) < 64 or _rms(x) < 1e-5:
+        return np.zeros(0), np.zeros(0)
+    y = signal.sosfiltfilt(signal.butter(4, min(hi, fs * 0.45), fs=fs, output="sos"), x - np.mean(x))
+    i = np.flatnonzero((y[:-1] < 0) & (y[1:] >= 0))
+    if len(i) < 3:
+        return np.zeros(0), np.zeros(0)
+    t = (i + y[i] / (y[i] - y[i + 1])) / fs
+    return (t[:-1] + t[1:]) / 2, 1.0 / np.diff(t)
+
+
+def glide(x: np.ndarray, fs: float, hi: float = 1000.0, ref: np.ndarray | None = None) -> dict | None:
+    """A glide between two steady pitches: the window's first 100 ms and last 150 ms give
+    the two; the times the pitch (in octaves) passes 10, 50 and 90 % of the way give the
+    rest. glide_ms is the 10-90 % time over 0.8: the whole glide if it is a straight line
+    in octaves. shape: 'linear' (the 50 % point halfway) or 'exponential' (a one-pole
+    slew passes it a quarter of the way). ref: the same note with no slew, on the other
+    jack: how long after the note the glide started."""
+    t, hz = pitch_track(x, fs, hi)
+    if len(t) < 8:
+        return None
+    f0, f1 = float(np.median(hz[t <= t[0] + 0.1])), float(np.median(hz[t >= t[-1] - 0.15]))
+    span = math.log2(f1 / f0)
+    if abs(span) < 0.25:
+        return None
+    share = np.log2(hz / f0) / span
+
+    def when(level: float, share: np.ndarray = share, t: np.ndarray = t) -> float | None:
+        k = np.flatnonzero(share >= level)
+        if not len(k) or k[0] == 0:
+            return None
+        k = int(k[0])
+        return float(t[k - 1] + (level - share[k - 1]) / (share[k] - share[k - 1]) * (t[k] - t[k - 1]))
+    t10, t50, t90 = when(0.1), when(0.5), when(0.9)
+    if t10 is None or t50 is None or t90 is None or t90 <= t10:
+        return None
+    whole = (t90 - t10) / 0.8
+    out = {"glide_ms": round(whole * 1000, 2), "rise_10_90_ms": round((t90 - t10) * 1000, 2), "from_hz": round(f0, 2),
+           "to_hz": round(f1, 2), "octaves": round(span, 3),
+           "shape": "linear" if (t50 - t10) / (t90 - t10) > 0.38 else "exponential"}
+    if ref is not None:
+        rt, rhz = pitch_track(ref, fs, hi)
+        if len(rt) >= 8:
+            r0, r1 = float(np.median(rhz[rt <= rt[0] + 0.1])), float(np.median(rhz[rt >= rt[-1] - 0.15]))
+            if abs(math.log2(r1 / r0)) >= 0.25:
+                step = when(0.5, np.log2(rhz / r0) / math.log2(r1 / r0), rt)
+                if step is not None:
+                    out["starts_after_note_ms"] = round((t10 - 0.1 * whole - step) * 1000, 2)
+    return out
+
+
 # what each kind of measure reads from its window: (value, detail). L and R are the window's two channels.
 
 def _m_pitch(x, _o, fs, m):
@@ -1275,6 +1648,11 @@ def _m_interval(left, right, fs, m):
     return (12 * math.log2(b / a), {"left_hz": round(a, 2), "right_hz": round(b, 2)}) if a and b else (None, {})
 
 
+def _m_glide(x, other, fs, m):
+    found = glide(x, fs, m.get("hi", 1000.0), other)
+    return (found["glide_ms"], {k: v for k, v in found.items() if k != "glide_ms"}) if found else (None, {})
+
+
 def _m_sound(left, right, fs, m):
     both = np.stack([left, right], axis=1)
     peak = float(np.max(np.abs(both))) if both.size else 0.0
@@ -1291,7 +1669,7 @@ _MEASURES: dict[str, Callable] = {
     "onsets": _m_onsets, "decay": _m_decay, "decay_shape": _m_decay_shape, "attack": _m_attack,
     "decay_to_sustain": _m_decay_to_sustain, "sustain": _m_sustain, "rate": _m_rate, "corner": _m_corner, "slope": _m_slope,
     "shape": _m_shape, "q": _m_q, "peak_db": _m_peak_db, "delay": _m_delay, "echo_step": _m_echo_step, "rt60": _m_rt60,
-    "direct_tail": _m_direct_tail, "onset_gap": _m_onset_gap, "interval": _m_interval, "sound": _m_sound,
+    "direct_tail": _m_direct_tail, "onset_gap": _m_onset_gap, "interval": _m_interval, "glide": _m_glide, "sound": _m_sound,
 }
 
 

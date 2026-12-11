@@ -14,6 +14,7 @@ what each block is and how a knob maps to Hz, ms and dB. The rules it follows:
 
     audio, report = render(patch, notes=[("A3", 100, 0.0, 0.5)], cc_snapshot={20: 64})
     audio, report, voice = render_voice("acid bass", [("C2", 100, 0.0, 0.3)])
+    audio, report = render(fx_patch, audio_in=dry)     # an effect: dry plays into its Audio Input
 
 audio is (samples, 2) at 48 kHz, the shape analysis.py and soundfile take
 (soundfile.write(path, audio, zoia_twin.FS)). The report names every module the twin
@@ -341,18 +342,20 @@ class _Oscillator(_Node):
             steps = np.cumsum(dt)
             raw = self.phase + steps - dt
             self.phase = float((self.phase + steps[-1]) % 1.0)
-        p = raw % 1.0
-        wave = self.wave
-        if wave == 0:
-            y = np.sin(2.0 * math.pi * p)
-        elif wave == 1:
-            duty = min(max(self.cv("duty_cycle"), 0.01), 0.99) if self.duty else 0.5
-            y = _saw((p - duty) % 1.0, dt) - _saw(p, dt) + (2.0 * duty - 1.0)
-        elif wave == 2:
-            y = 1.0 - 4.0 * np.abs(((p + 0.25) % 1.0) - 0.5)
-        else:
-            y = _saw(p, dt)
-        self.out["out"] = y
+        duty = min(max(self.cv("duty_cycle"), 0.01), 0.99) if self.wave == 1 and self.duty else 0.5
+        self.out["out"] = _shape(self.wave, raw % 1.0, dt, duty)
+
+
+def _shape(wave: int, p: np.ndarray, dt: Any, duty: float = 0.5) -> np.ndarray:
+    """One block of the Oscillator's waves (sine, square, triangle, saw) at phases p
+    (0..1), dt the phase step per sample; the Ring Modulator's carrier uses them too."""
+    if wave == 0:
+        return np.sin(2.0 * math.pi * p)
+    if wave == 1:
+        return _saw((p - duty) % 1.0, dt) - _saw(p, dt) + (2.0 * duty - 1.0)
+    if wave == 2:
+        return 1.0 - 4.0 * np.abs(((p + 0.25) % 1.0) - 0.5)
+    return _saw(p, dt)
 
 
 class _Noise(_Node):
@@ -704,7 +707,282 @@ class _Drive(_Node):
 
 
 class _AudioInput(_Node):
-    """Nothing is plugged in: silence."""
+    """The pedal's input jacks: render's audio_in, left jack to out_l and right jack to
+    out_r, or silence when nothing was given."""
+    audio_assume = ("Audio Input: the audio_in array's full scale is the pedal's full scale (the input pad and the "
+                    "converters are not modelled); a mono array goes to both jacks",)
+
+    def setup(self) -> None:
+        self.feeds: list[tuple[str, np.ndarray]] = []
+        jacks = self.twin.audio_in
+        if jacks is None:
+            return
+        self.assume = self.audio_assume
+        for name, jack in (("out_l", jacks[0]), ("out_r", jacks[1])):
+            if name in self.out:
+                self.feeds.append((name, jack))
+
+    def step(self) -> None:
+        at = self.twin.at
+        for name, jack in self.feeds:
+            self.out[name] = jack[at:at + BLOCK]
+
+
+class _EnvFollower(_Node):
+    assume = ("Env Follower: follows each block's peak (the input's largest absolute value); rise and fall are "
+              "one-pole time constants (the CV goes 63 % of the way in that time); with the rise/fall option off "
+              "they are the catalogue's defaults, about 4 ms and 33 ms",
+              "Env Follower: the linear output is the peak as an amplitude (full scale = 1); the log output is 0 at "
+              "-60 dBFS and 1 at full scale, a straight line in dB. The pedal's scales are not yet measured")
+
+    def setup(self) -> None:
+        self.controls, self.linear = self.opts[0] == 1, self.opts[1] == 1
+        shown = {b.name: b.default for b in self.mt.blocks((1,) + self.opts[1:]) if b.kind == "param"}
+        self.fixed = {"rise": _TIME60(shown["rise"]), "fall": _TIME60(shown["fall"])}
+        self.y = 0.0
+
+    def step(self) -> None:
+        x = self.audio("in")
+        level = 0.0 if x is None else float(np.abs(x).max())
+        name = "rise" if level > self.y else "fall"
+        t = _TIME60(self.cv(name)) if self.controls else self.fixed[name]
+        self.y += (level - self.y) * (1.0 - math.exp(-BLOCK_MS / t))
+        if self.linear:
+            self.out["cv_out"] = self.y
+        else:
+            self.out["cv_out"] = max(1.0 + 20.0 * math.log10(self.y) / 60.0, 0.0) if self.y > 1e-3 else 0.0
+
+
+class _RingMod(_Node):
+    assume = ("Ring Modulator: the output is the input times the carrier (its own carrier is the Oscillator's wave "
+              "at full scale +-1, an external one is used as it comes), crossfaded with the dry input by mix "
+              "(1 = all ring, 0 = all dry); upsampling is not modelled",
+              "Ring Modulator: blocks 2-4 (external carrier, duty cycle, mix) are in the Module Index's order and "
+              "have not yet been seen in a real patch")
+
+    def setup(self) -> None:
+        self.wave, self.ext, self.duty = self.opts[0], self.opts[1] == 1, self.opts[2] == 1
+        self.phase = (float(np.random.default_rng([self.twin.seed, self.index]).random())
+                      if self.twin.free_running else 0.0)
+
+    def step(self) -> None:
+        x = self.audio("in")
+        if self.ext:
+            carrier = self.audio("carrier_in")
+        else:
+            f = min(27.5 * 2.0 ** (10.0 * self.cv("frequency", -1.0, 1.0)), zm.FREQ_TOP)
+            dt = f / FS
+            raw = self.phase + dt * _IDX
+            self.phase = (self.phase + dt * BLOCK) % 1.0
+            duty = min(max(self.cv("duty_cycle"), 0.01), 0.99) if self.wave == 1 and self.duty else 0.5
+            carrier = _shape(self.wave, raw % 1.0, dt, duty) if x is not None else None
+        if x is None:
+            self.out["out"] = ZERO
+            return
+        mix = self.cv("mix") if self.has("mix") else 1.0
+        ring = ZERO if carrier is None else x * carrier
+        self.out["out"] = ring if mix >= 1.0 else x * (1.0 - mix) + ring * mix
+
+
+class _MultiFilter(_Node):
+    crude = ("an RBJ-cookbook biquad for each shape (the low-, high- and band-pass 12 dB an octave, the band-pass "
+             "0 dB at its centre), new coefficients once per block: the right bands, not the pedal's exact curves")
+    assume = ("Multi Filter: Q is 0.1 x 1000^knob (0.1 to 100), as creaper's notes read the Module Index (the "
+              "catalogue lists the knob as a plain 0-1); the shelves and the bell take Q as their width and the "
+              "gain knob as -40..+40 dB",)
+    SHAPES = ("lowpass", "hi shelf", "bell", "highpass", "low shelf", "bandpass")
+
+    def setup(self) -> None:
+        self.shape = self.SHAPES[self.opts[0]] if self.opts[0] < len(self.SHAPES) else "lowpass"
+        self.zi = np.zeros(2)
+        self.key: tuple | None = None
+        self.ba: tuple[np.ndarray, np.ndarray] = (np.ones(1), np.ones(1))
+
+    def _coefficients(self, f: float, q: float, db: float) -> tuple[np.ndarray, np.ndarray]:
+        w = 2.0 * math.pi * f / FS
+        cw, alpha = math.cos(w), math.sin(w) / (2.0 * q)
+        a = 10.0 ** (db / 40.0)
+        s = self.shape
+        if s == "lowpass":
+            b, den = ((1 - cw) / 2, 1 - cw, (1 - cw) / 2), (1 + alpha, -2 * cw, 1 - alpha)
+        elif s == "highpass":
+            b, den = ((1 + cw) / 2, -(1 + cw), (1 + cw) / 2), (1 + alpha, -2 * cw, 1 - alpha)
+        elif s == "bandpass":
+            b, den = (alpha, 0.0, -alpha), (1 + alpha, -2 * cw, 1 - alpha)
+        elif s == "bell":
+            b, den = (1 + alpha * a, -2 * cw, 1 - alpha * a), (1 + alpha / a, -2 * cw, 1 - alpha / a)
+        else:
+            sq = 2.0 * math.sqrt(a) * alpha
+            if s == "low shelf":
+                b = (a * ((a + 1) - (a - 1) * cw + sq), 2 * a * ((a - 1) - (a + 1) * cw), a * ((a + 1) - (a - 1) * cw - sq))
+                den = ((a + 1) + (a - 1) * cw + sq, -2 * ((a - 1) + (a + 1) * cw), (a + 1) + (a - 1) * cw - sq)
+            else:
+                b = (a * ((a + 1) + (a - 1) * cw + sq), -2 * a * ((a - 1) + (a + 1) * cw), a * ((a + 1) + (a - 1) * cw - sq))
+                den = ((a + 1) - (a - 1) * cw + sq, 2 * ((a - 1) - (a + 1) * cw), (a + 1) - (a - 1) * cw - sq)
+        return np.array(b) / den[0], np.array(den) / den[0]
+
+    def step(self) -> None:
+        x = self.audio("in")
+        if x is None:
+            if np.abs(self.zi).sum() < 1e-10:
+                self.zi[:] = 0.0
+                self.out["out"] = ZERO
+                return
+            x = ZERO
+        f = min(27.5 * 2.0 ** (10.0 * self.cv("frequency", -1.0, 1.0)), 0.45 * FS)
+        q = 0.1 * 1000.0 ** self.cv("q")
+        db = zm.CURVES["pm40"].from_knob(self.cv("gain")) if self.has("gain") else 0.0
+        key = (f, q, db)
+        if key != self.key:
+            self.key, self.ba = key, self._coefficients(f, q, db)
+        y, self.zi = lfilter(self.ba[0], self.ba[1], x, zi=self.zi)
+        self.out["out"] = y
+
+
+class _Compressor(_Node):
+    crude = ("a feed-forward peak compressor with a hard knee and no make-up gain: one gain for each block, set "
+             "from that block's peak (the louder side, or the sidechain), smoothed by attack and release and "
+             "glided across the block")
+    assume = ("Compressor: attack 0-10 ms, release 10 ms-2 s and ratio 1:1-20:1 (infinite at the top) are taken as "
+              "straight lines over their knobs, which nobody has measured; without their controls they are 5 ms, "
+              "1.05 s and 10.5:1 (the manual); the threshold is in dB of the input's peak",)
+
+    def setup(self) -> None:
+        self.stereo, self.external = self.opts[3] == 1, self.opts[4] == 1
+        self.reduction, self.gain = 0.0, 1.0
+
+    def step(self) -> None:
+        left = self.audio("in_l")
+        right = self.audio("in_r") if self.stereo else None
+        side = self.audio("sidechain_in") if self.external else None
+        peak = 0.0
+        for x in ((side,) if self.external else (left, right)):
+            if x is not None:
+                peak = max(peak, float(np.abs(x).max()))
+        threshold = zm.CURVES["threshold80"].from_knob(self.cv("threshold"))
+        k = self.cv("ratio") if self.has("ratio") else 0.5
+        over = 20.0 * math.log10(peak) - threshold if peak > 0 else 0.0
+        target = 0.0
+        if over > 0:
+            target = -over if k >= 0.999 else -over * (1.0 - 1.0 / (1.0 + 19.0 * k))
+        if target < self.reduction:
+            ms = 10.0 * self.cv("attack") if self.has("attack") else 5.0
+        else:
+            ms = 10.0 + 1990.0 * self.cv("release") if self.has("release") else 1050.0
+        self.reduction += (target - self.reduction) * (1.0 - math.exp(-BLOCK_MS / ms) if ms > 0 else 1.0)
+        gain, was = _amp(self.reduction), self.gain
+        self.gain = gain
+        glide: Any = gain if gain == was else was + (gain - was) * _RAMP
+        self.out["out_l"] = ZERO if left is None else left * glide
+        if "out_r" in self.out:
+            self.out["out_r"] = ZERO if right is None else right * glide
+
+
+class _BitCrusher(_Node):
+    assume = ("Bit Crusher: the input (full scale +-1) is rounded to the nearest step of 2^(crushed bits - 31): "
+              "crushing 31 bits leaves -1, 0 and 1, crushing 0 leaves the sound as it was; with fractions off the "
+              "crushed bits are whole numbers (rounded down)",)
+
+    def step(self) -> None:
+        x = self.audio("in")
+        if x is None:
+            self.out["out"] = ZERO
+            return
+        bits = zm.CURVES["bits"].from_knob(self.cv("crushed_bits"))
+        if self.opts[0] == 0:
+            bits = math.floor(bits + 1e-9)
+        step = 2.0 ** (bits - 31.0)
+        self.out["out"] = np.round(x / step) * step
+
+
+class _Aliaser(_Node):
+    assume = ("Aliaser: a sample-and-hold with no filter before it, keeping one sample in every 1 + 99 x amount "
+              "(1 to 100 samples, fractions allowed, a straight line over the knob); the Module Index gives the "
+              "amount in samples and a decoder in Hz: neither the unit nor this range is checked",)
+
+    def setup(self) -> None:
+        self.held, self.t = 0.0, 0.0              # the sample held, and samples since it was taken
+
+    def step(self) -> None:
+        x = self.audio("in")
+        if x is None:
+            if self.held == 0.0:
+                self.out["out"] = ZERO
+                return
+            x = np.zeros(BLOCK)
+        n = 1.0 + 99.0 * self.cv("amount")
+        seg = np.floor((self.t + 1.0 + _IDX) / n)
+        take = seg != np.concatenate(([0.0], seg[:-1]))
+        last = np.maximum.accumulate(np.where(take, np.arange(BLOCK), -1))
+        y = np.where(last >= 0, x[np.maximum(last, 0)], self.held)
+        self.held = float(y[-1])
+        self.t = self.t + BLOCK - n * float(seg[-1])
+        self.out["out"] = y
+
+
+class _PitchShifter(_Node):
+    crude = ("a phase vocoder (2048-sample frames every 512 samples, each partial's frequency read from its phase "
+             "and scaled): the right pitch, with that method's smeared attacks, about 40 ms of delay and a level "
+             "that can sit a few dB low after a shift, not the pedal's algorithm")
+    assume = ("Pitch Shifter: the knob is 0.1 an octave from its middle (0.5 = no shift; 0 and 1 = five octaves down "
+              "and up, the decoder's +-60 semitones) and a CV adds to it as pitch; the level is unchanged (version 1 "
+              "is quieter than version 0 by an amount not known)",)
+    N, HOP = 2048, 512
+
+    def setup(self) -> None:
+        n = self.N
+        self.window = 0.5 - 0.5 * np.cos(2.0 * math.pi * np.arange(n) / n)
+        self.bins = np.arange(n // 2 + 1)
+        self.expect = 2.0 * math.pi * self.HOP / n * self.bins       # a bin's phase step over one hop
+        self._clear()
+
+    def _clear(self) -> None:
+        n = self.N
+        self.held, self.pending = np.zeros(n), np.zeros(n)            # the last n samples in; the overlap-add out
+        self.was = np.zeros(n // 2 + 1)                               # each bin's phase in the last frame
+        self.phase = np.zeros(n // 2 + 1)                             # each output bin's running phase
+        self.since, self.quiet, self.idle = 0, 0, True
+
+    def _frame(self) -> None:
+        n, hop = self.N, self.HOP
+        spectrum = np.fft.rfft(self.held * self.window)
+        mag, ph = np.abs(spectrum), np.angle(spectrum)
+        drift = ph - self.was - self.expect
+        self.was = ph
+        drift = (drift + math.pi) % (2.0 * math.pi) - math.pi
+        true = self.bins + drift * n / (2.0 * math.pi * hop)          # each bin's frequency, in bins
+        ratio = 2.0 ** (10.0 * (self.cv("pitch_shift") - 0.5))
+        to = np.rint(self.bins * ratio).astype(np.int64)
+        keep = to < len(self.bins)
+        new_mag, new_freq = np.zeros(len(self.bins)), np.zeros(len(self.bins))
+        np.add.at(new_mag, to[keep], mag[keep])
+        new_freq[to[keep]] = true[keep] * ratio
+        self.phase = (self.phase + 2.0 * math.pi * hop / n * new_freq) % (2.0 * math.pi)
+        out = np.fft.irfft(new_mag * np.exp(1j * self.phase), n) * self.window
+        self.pending += out / 1.5                                     # Hann in and out at a quarter-frame hop sum to 1.5
+
+    def step(self) -> None:
+        x = self.audio("in")
+        if x is None:
+            self.quiet += BLOCK
+            if self.quiet > 2 * self.N:
+                if not self.idle:
+                    self._clear()
+                self.out["out"] = ZERO
+                return
+            x = ZERO
+        else:
+            self.quiet, self.idle = 0, False
+        self.held[:-BLOCK] = self.held[BLOCK:]
+        self.held[-BLOCK:] = x
+        self.since += BLOCK
+        if self.since >= self.HOP:
+            self.since = 0
+            self._frame()
+        y = self.pending[:BLOCK].copy()
+        self.pending[:-BLOCK] = self.pending[BLOCK:]
+        self.pending[-BLOCK:] = 0.0
+        self.out["out"] = y
 
 
 class _AudioOutput(_Node):
@@ -858,6 +1136,39 @@ class _Reverb(_Stereo):
             self.out[name] = x * (1.0 - mix) + wet * mix
 
 
+class _Diffuser(_Node):
+    crude = ("four all-pass filters in series (the longest `size` samples, the others 0.73, 0.53 and 0.37 of it, "
+             "none under one block), each with the gain knob as its coefficient: it smears a sound over time and "
+             "keeps its energy; mod width and mod rate are ignored")
+    assume = ("Diffuser: size is 80 to 5000 samples in a straight line over the knob (creaper's notes give the "
+              "range, not the curve); gain is each all-pass's coefficient, an amplitude held under 0.95",)
+    RATIOS = (1.0, 0.73, 0.53, 0.37)
+
+    def setup(self) -> None:
+        self.tapes = [_Tape(5000) for _ in self.RATIOS]
+        self.quiet = 0
+
+    def step(self) -> None:
+        x = self.audio("in")
+        if x is None:
+            self.quiet += BLOCK
+            if self.quiet > 200 * 5000:               # long after the longest echo has died away
+                self.out["out"] = ZERO
+                return
+            x = ZERO
+        else:
+            self.quiet = 0
+        g = min(self.cv("gain"), 0.95)
+        size = 80.0 + 4920.0 * self.cv("size")
+        y = x
+        for ratio, tape in zip(self.RATIOS, self.tapes):
+            back = tape.read(float(max(round(size * ratio), BLOCK)))
+            v = y + g * back
+            tape.write(v)
+            y = back - g * v
+        self.out["out"] = y
+
+
 MODELS: dict[str, type[_Node]] = {
     "midi_notes_in": _Keys, "midi_cc_in": _CcIn, "value": _Value, "oscillator": _Oscillator, "noise": _Noise,
     "vca": _Vca, "audio_multiply": _AudioMultiply, "sv_filter": _SvFilter, "adsr": _Adsr, "lfo": _Lfo,
@@ -866,15 +1177,20 @@ MODELS: dict[str, type[_Node]] = {
     "audio_balance": _Balance, "od_distortion": _Drive, "fuzz": _Drive, "audio_input": _AudioInput,
     "audio_output": _AudioOutput, "chorus": _Chorus, "delay_w_mod": _DelayMod, "delay_line": _DelayLine,
     "reverb_lite": _Reverb, "plate_reverb": _Reverb, "hall_reverb": _Reverb, "room_reverb": _Reverb,
-    "ghostverb": _Reverb,
+    "ghostverb": _Reverb, "env_follower": _EnvFollower, "ring_modulator": _RingMod, "multi_filter": _MultiFilter,
+    "diffuser": _Diffuser, "compressor": _Compressor, "bit_crusher": _BitCrusher, "aliaser": _Aliaser,
+    "pitch_shifter": _PitchShifter,
 }
 
 
 # -------------------------------------------------------------------------- the engine
 
 class _Twin:
-    def __init__(self, patch: zoia.Patch, seed: int = 0, free_running: bool = True):
+    def __init__(self, patch: zoia.Patch, seed: int = 0, free_running: bool = True,
+                 audio_in: tuple[np.ndarray, np.ndarray] | None = None):
         self.patch, self.seed, self.free_running = patch, seed, free_running
+        self.audio_in = audio_in                 # (left jack, right jack), each as long as the render
+        self.at = 0                              # the first sample of the block being run
         self.report = TwinReport(modules=len(patch.modules))
         self.events: list[tuple] = []
         self.mix = [ZERO, ZERO]
@@ -889,6 +1205,11 @@ class _Twin:
         self._link()
         self.order = self._order()
         self._describe()
+        inputs = [n for n in self.nodes if isinstance(n, _AudioInput)]
+        if audio_in is not None and not inputs:
+            self.report.ignored.append("audio_in was given, but the patch has no Audio Input module to play it")
+        elif audio_in is None and inputs:
+            self.report.ignored.append("Audio Input: nothing was given to audio_in, so it played silence")
 
     def _link(self) -> None:
         self.edges: list[tuple[int, int, str]] = []
@@ -957,6 +1278,7 @@ class _Twin:
         for b in range(blocks):
             self.events = events.get(b, ())
             self.mix = [ZERO, ZERO]
+            self.at = b * BLOCK
             for node, audio_outs in order:
                 node.step()
                 for name in audio_outs:
@@ -1039,9 +1361,23 @@ def _cc_value(value: Any) -> int:
     return v
 
 
+def _jacks(audio_in: Any) -> np.ndarray:
+    """audio_in as (samples, 2): a mono array goes to both jacks."""
+    x = np.asarray(audio_in, dtype=float)
+    if x.ndim == 1:
+        x = np.stack([x, x], axis=1)
+    elif x.ndim == 2 and x.shape[1] == 1:
+        x = np.repeat(x, 2, axis=1)
+    if x.ndim != 2 or x.shape[1] != 2 or not len(x):
+        raise ValueError(f"audio_in of shape {x.shape}: give (samples,) or (samples, 2) at 48 kHz")
+    if not np.isfinite(x).all():
+        raise ValueError("audio_in holds values that are not numbers (NaN or infinite)")
+    return x
+
+
 def render(patch: zoia.Patch, notes: Iterable = (), ccs: Iterable = (), cc_snapshot: dict | None = None,
            seconds: float | None = None, tail: float = 1.0, seed: int = 0, probes: Iterable[str] = (),
-           clip: bool = True, free_running: bool = True) -> tuple[np.ndarray, TwinReport]:
+           clip: bool = True, free_running: bool = True, audio_in: Any = None) -> tuple[np.ndarray, TwinReport]:
     """Play a patch: (audio, report). audio is (samples, 2) at 48 kHz.
 
     notes: (note, velocity, start s, length s) each, the note a MIDI number or a name
@@ -1060,15 +1396,30 @@ def render(patch: zoia.Patch, notes: Iterable = (), ccs: Iterable = (), cc_snaps
     block (a CV's value, an audio output's peak).
     clip: hold the result to +-1 as the pedal's converter would (the report counts the
     samples); off to see how far over a patch goes.
+    audio_in: what is plugged into the pedal's inputs, an array at 48 kHz, (samples,) for
+    both jacks or (samples, 2) for left and right; every Audio Input module plays it.
+    Without seconds the render then lasts at least the input plus `tail`.
     """
     began = time.perf_counter()
-    twin = _Twin(patch, seed, free_running)
     events, end = _events(notes, ccs, cc_snapshot)
+    given = None if audio_in is None else _jacks(audio_in)
+    if given is not None:
+        end = max(end, len(given) / FS)
     length = float(seconds) if seconds is not None else end + tail
     if not 0 < length <= 600:
         raise ValueError(f"{length} s: a render is up to 600 s")
     blocks = max(int(math.ceil(length * FS / BLOCK)), 1)
-    audio = twin.run(events, blocks, [twin.probe(p) for p in probes])
+    jacks = None
+    if given is not None:
+        padded = np.zeros((blocks * BLOCK, 2))
+        n = min(len(given), blocks * BLOCK)
+        padded[:n] = given[:n]
+        jacks = (np.ascontiguousarray(padded[:, 0]), np.ascontiguousarray(padded[:, 1]))
+        for jack in jacks:
+            jack.flags.writeable = False                       # modules get views of it: none may write
+    twin = _Twin(patch, seed, free_running, jacks)
+    with np.errstate(over="ignore", invalid="ignore"):         # a runaway is reported below
+        audio = twin.run(events, blocks, [twin.probe(p) for p in probes])
     report = twin.report
     report.seconds = blocks * BLOCK / FS
     if not np.isfinite(audio).all():

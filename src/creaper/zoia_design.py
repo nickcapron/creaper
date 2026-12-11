@@ -24,14 +24,16 @@ A description is plain data (JSON-able):
 
 Block names come from zoia_modules (each module type lists its shown blocks). Values
 for a parameter: a number in the block's own unit (Hz, ms, dB, % ...), a string with a
-unit ("1.2 kHz", "300 ms", "-6 dB", "40%"), a note name for a pitch ("A2"), a
+unit ("1.2 kHz", "300 ms", "-6 dB", "40%", "300 Q"), a note name for a pitch ("A2"), a
 transposition from the played note ("+12 st": for a frequency a MIDI note also drives),
 or {"knob": 0.3} for the raw 0..1 position. Connection strength: "-6 dB", "50%", or a
 number of dB; 0 dB (100 %) when left out.
 
 A macro is a MIDI CC In module joined to each target: the target's knob sits at "from"
 and the CC (0..127) moves it to "to". The CC In module sends 0..1, so a downward macro
-goes through a CV Invert. creaper then shapes a sound with CCs alone, no card trip.
+goes through a CV Invert. creaper then shapes a sound with CCs alone, no card trip. A
+macro with "smooth": "20 ms" runs the CC through a CV Filter first: a 7-bit CC moves a
+5-octave cutoff half a semitone a step, and a resonant filter swept by it stair-steps.
 """
 
 from __future__ import annotations
@@ -57,6 +59,7 @@ _UNITS = {
     "hz": ("Hz", 1.0), "khz": ("Hz", 1000.0),
     "ms": ("ms", 1.0), "s": ("s", 1.0), "sec": ("s", 1.0),
     "db": ("dB", 1.0), "%": ("%", 1.0), "x": ("x", 1.0),
+    "q": ("Q", 1.0),                    # filter resonance: '300 Q'
 }
 _NOTE = re.compile(r"^([A-Ga-g])([#b]?)(-?\d+)$")
 _SEMI = {"c": 0, "d": 2, "e": 4, "f": 5, "g": 7, "a": 9, "b": 11}
@@ -190,7 +193,7 @@ def knob_value(block: zm.Block, value: Any, what: str, played: bool = False) -> 
         else:
             q = _QUANTITY.match(text.replace(",", ""))
             if not q:
-                raise DesignError(f"{what}: can't read {value!r} (a number, '300 ms', '1.2 kHz', '-6 dB', 'A2', '+12 st' or {{'knob': 0.4}})")
+                raise DesignError(f"{what}: can't read {value!r} (a number, '300 ms', '1.2 kHz', '-6 dB', '300 Q', 'A2', '+12 st' or {{'knob': 0.4}})")
             number, unit = float(q.group(1)), q.group(2)
             if curve is None:
                 if unit not in ("", "%"):
@@ -229,7 +232,7 @@ SOURCES = {"oscillator", "noise", "audio_input"}       # make sound whatever the
 def _label(text: Any) -> str:
     """A module or macro name the ZOIA can show: its characters only, 16 of them."""
     clean = re.sub(r"[^A-Za-z0-9 .-]+", " ", str(text)).strip()
-    return re.sub(r" +", " ", clean)[: zoia.NAME_BYTES] or "creaper"
+    return re.sub(r" +", " ", clean)[: zoia.NAME_BYTES].rstrip() or "creaper"
 
 
 def _add_connection(conns: list, c: tuple, what: str) -> None:
@@ -353,6 +356,36 @@ def _layout(mods: list[_Placed], pinned_pages: dict[str, int]) -> int:
         cursor += w
         used[page] = cursor
     return page + 1
+
+
+SMOOTH_DEFAULT = "20 ms"      # a macro's "smooth": True: long enough to hide 7-bit steps, short enough to play
+
+
+def _smoother(mac: dict, ccmod: _Placed, out_block: zm.Block, placed: dict[str, _Placed], mods: list[_Placed],
+              conns: list, mname: str) -> tuple[_Placed, zm.Block, str | None]:
+    """A macro's "smooth": a CV Filter (0.1 % CPU) after its MIDI CC In, so the targets
+    glide between the CC's 128 steps. Returns what the targets connect from (the filter,
+    or the CC In itself when the macro is not smoothed) and the smoothing time as text."""
+    value = mac.get("smooth")
+    if value is None or value is False:
+        return ccmod, out_block, None
+    if value is True:
+        value = SMOOTH_DEFAULT
+    f_mt = zm.module_type("cv_filter")
+    f_opts = zm.option_bytes(f_mt, None)
+    tc, cv_in = f_mt.block(f_opts, "time_constant"), f_mt.block(f_opts, "cv_in")
+    out = [b for b in f_mt.blocks(f_opts) if b.kind == "cv_out"][0]
+    knobs = {b.id: b.default for b in f_mt.params(f_opts)}
+    knobs[tc.id] = knob_value(tc, value, f"macro {mname} smooth")
+    knobs[cv_in.id] = 0.0                                   # the CC alone sets where it goes
+    fkey = ccmod.id + "_smooth"
+    while fkey in placed:
+        fkey += "_"
+    filt = _Placed(fkey, f_mt, f_opts, knobs, _label(mname[:9] + " smooth"), COLOR_IDS["white"])
+    placed[fkey] = filt
+    mods.append(filt)
+    _add_connection(conns, (ccmod, out_block, filt, cv_in, zoia.STRENGTH_MAX), f"macro {mname}")
+    return filt, out, describe_knob(tc, knobs[tc.id])
 
 
 def compile_patch(spec: dict) -> tuple[zoia.Patch, Report]:
@@ -490,6 +523,7 @@ def compile_patch(spec: dict) -> tuple[zoia.Patch, Report]:
         placed[key] = ccmod
         mods.append(ccmod)
         out_block = [b for b in cc_mt.blocks(cc_opts) if b.kind == "cv_out"][0]
+        feed, feed_block, smooth = _smoother(mac, ccmod, out_block, placed, mods, conns, mname)   # the CC, or its CV Filter
         inverter: tuple[_Placed, zm.Block, zm.Block] | None = None
         targets = []
         seen_targets: set[str] = set()
@@ -509,7 +543,7 @@ def compile_patch(spec: dict) -> tuple[zoia.Patch, Report]:
             if abs(span) < 1e-4:
                 raise DesignError(f"macro {mname}: from and to are the same on {t.get('target')}")
             tp.knobs[tb.id] = lo
-            source, sblock = ccmod, out_block
+            source, sblock = feed, feed_block
             if span < 0:
                 if inverter is None:
                     inv_mt = zm.module_type("cv_invert")
@@ -523,12 +557,15 @@ def compile_patch(spec: dict) -> tuple[zoia.Patch, Report]:
                     mods.append(inv)
                     ib = [b for b in inv_mt.blocks(inv_opts) if b.kind == "param"][0]
                     ob = [b for b in inv_mt.blocks(inv_opts) if b.kind == "cv_out"][0]
-                    _add_connection(conns, (ccmod, out_block, inv, ib, zoia.STRENGTH_MAX), f"macro {mname}")
+                    _add_connection(conns, (feed, feed_block, inv, ib, zoia.STRENGTH_MAX), f"macro {mname}")
                     inverter = (inv, ib, ob)
                 source, sblock = inverter[0], inverter[2]
             _add_connection(conns, (source, sblock, tp, tb, strength_word(f"{abs(span) * 100:.4f}%")), f"macro {mname}")
             targets.append({"target": t["target"], "from": describe_knob(tb, lo), "to": describe_knob(tb, hi)})
-        report.macros.append({"name": mname, "cc": cc, "channel": channel, "targets": targets})
+        entry: dict[str, Any] = {"name": mname, "cc": cc, "channel": channel, "targets": targets}
+        if smooth:
+            entry["smooth"] = smooth
+        report.macros.append(entry)
 
     # placement, then the file's own records
     report.pages = _layout(mods, pinned)
@@ -617,39 +654,144 @@ def _check(mods: list[_Placed], conns: list, report: Report) -> None:
                                    f"lower each connection (about {-20 * math.log10(len(words)):.0f} dB each) or it clips")
 
     # feedback: a loop of audio connections whose gains multiply to 0 dB or more grows until it clips
-    budget = [20000]                     # paths walked in all: a dense patch must not hang the check
+    order = {p.id: i for i, p in enumerate(mods)}
+    loops = sorted(_loud_loops(audio_edges, order), key=lambda x: -x[0])
+    for gain, path in loops[:LOOP_WARNINGS]:
+        report.warnings.append(f"feedback loop {path} at {gain:+.1f} dB of connections: below 0 dB, with a filter "
+                               f"in it, or it runs away (module gains add to this)")
+    if len(loops) > LOOP_WARNINGS:
+        report.warnings.append(f"and {len(loops) - LOOP_WARNINGS} more feedback loops at 0 dB or more: lower the "
+                               f"connections between these modules, then compile again")
 
-    def loops_from(start: str) -> list[list[tuple[str, int]]]:
-        found, path = [], []
 
-        def walk(node: str, seen: set[str]) -> None:
-            for nxt, w in audio_edges.get(node, []):
-                budget[0] -= 1
-                if budget[0] < 0:
-                    return
-                if nxt == start:
-                    found.append(path + [(nxt, w)])
-                elif nxt not in seen and len(path) < 12:
-                    path.append((nxt, w))
-                    walk(nxt, seen | {nxt})
-                    path.pop()
-        walk(start, {start})
-        return found
+LOOP_WARNINGS = 12       # the loudest loops named one by one; past that, a count
+LOOP_ROUNDS = 4          # searches again after taking out the loops found: for a loud loop a louder one hid
 
-    loudest: dict[frozenset, tuple[float, str]] = {}
-    for m in audio_edges:
-        for loop in loops_from(m):
-            key = frozenset(n for n, _ in loop)
-            gain = sum(_db(w) for _, w in loop)
-            if key not in loudest or gain > loudest[key][0]:
-                loudest[key] = (gain, " > ".join([m] + [n for n, _ in loop]))
-    if budget[0] < 0:
-        report.warnings.append("feedback check stopped early: the patch has too many audio paths to follow all of "
-                               "them. Check its loops by hand (each loop's connections should add to below 0 dB)")
-    for gain, path in loudest.values():
-        if gain >= 0:
-            report.warnings.append(f"feedback loop {path} at {gain:+.1f} dB of connections: below 0 dB, with a filter "
-                                   f"in it, or it runs away (module gains add to this)")
+
+def _loud_loops(audio_edges: dict[str, list[tuple[str, int]]], order: dict[str, int]) -> list[tuple[float, str]]:
+    """Every loop of audio connections whose strengths add to 0 dB or more, once per set of
+    modules at its loudest: (dB, 'a > b > c > a'), each loop written from its first module.
+
+    Gains are the stored words less 0 dB, whole hundredths of a dB, so 'at or over 0 dB'
+    is exact. A module into itself and two modules into each other come from one pass over
+    the connections. Longer loops come from a best-gain search from each module that sits
+    in a tangle of three or more (Bellman-Ford's relaxation, step by step): the loudest
+    walk of k connections from the module back to it, for k up to the tangle's size. A
+    closed walk at 0 dB or more holds at least one loop at 0 dB or more, so each such walk
+    is split into its loops and the loud ones kept. The search costs modules x modules x
+    connections, with no budget: a dense patch is checked whole. Then the connections of
+    the loops found are taken out and the search runs again, LOOP_ROUNDS times at most, for
+    a loud loop that a louder one in the same tangle hid. A patch with a loud loop always
+    gets at least one warning."""
+    gain: dict[tuple[str, str], int] = {}
+    for src, outs in audio_edges.items():
+        for dst, word in outs:
+            g = word - zoia.STRENGTH_MAX
+            if (src, dst) not in gain or g > gain[(src, dst)]:
+                gain[(src, dst)] = g             # two connections between a pair: the louder one
+    loudest: dict[frozenset, tuple[int, list[str]]] = {}
+
+    def keep(cycle: list[str]) -> bool:
+        """A loop (its modules in order, the first not repeated): kept if loud and new or louder."""
+        g = sum(gain[(cycle[i], cycle[(i + 1) % len(cycle)])] for i in range(len(cycle)))
+        if g < 0:
+            return False
+        first = min(range(len(cycle)), key=lambda i: order.get(cycle[i], 0))
+        cycle = cycle[first:] + cycle[:first]
+        key = frozenset(cycle)
+        if key in loudest and loudest[key][0] >= g:
+            return False
+        loudest[key] = (g, cycle)
+        return True
+
+    for (a, b), g in gain.items():               # one pass: self-loops and pairs
+        if a == b:
+            keep([a])
+        elif order.get(a, 0) < order.get(b, 0) and (b, a) in gain:
+            keep([a, b])
+
+    edges = {e: g for e, g in gain.items() if e[0] != e[1]}
+    for _ in range(LOOP_ROUNDS):
+        found: list[list[str]] = []
+        for group in _tangles(edges):
+            inner = [(a, b, g) for (a, b), g in edges.items() if a in group and b in group]
+            for start in sorted(group, key=lambda m: order.get(m, 0)):
+                for walk in _loud_returns(start, inner, len(group)):
+                    found += [c for c in _split(walk) if keep(c)]
+        if not found:
+            break
+        for cycle in found:
+            for i in range(len(cycle)):
+                edges.pop((cycle[i], cycle[(i + 1) % len(cycle)]), None)
+    return [(g / 100.0, " > ".join(cycle + [cycle[0]])) for g, cycle in loudest.values()]
+
+
+def _tangles(edges: dict[tuple[str, str], int]) -> list[set[str]]:
+    """Groups of three or more modules that each reach every other (where loops longer
+    than two live)."""
+    nxt: dict[str, set[str]] = {}
+    for a, b in edges:
+        nxt.setdefault(a, set()).add(b)
+    reach: dict[str, set[str]] = {}
+    for a in nxt:
+        seen, stack = set(), [a]
+        while stack:
+            for b in nxt.get(stack.pop(), ()):
+                if b not in seen:
+                    seen.add(b)
+                    stack.append(b)
+        reach[a] = seen
+    groups, done = [], set()
+    for a in nxt:
+        if a in done or a not in reach[a]:
+            continue
+        group = {a} | {b for b in reach[a] if a in reach.get(b, ())}
+        done |= group
+        if len(group) >= 3:
+            groups.append(group)
+    return groups
+
+
+def _loud_returns(start: str, inner: list[tuple[str, str, int]], size: int) -> list[list[str]]:
+    """The loudest walk of k connections from start back to it, for each k up to size
+    whose walk adds to 0 dB or more: each as its modules, start first and last."""
+    layers: list[dict[str, tuple[int, str | None]]] = [{start: (0, None)}]
+    walks = []
+    for k in range(1, size + 1):
+        prev, cur = layers[-1], {}
+        for a, b, g in inner:
+            if a in prev:
+                total = prev[a][0] + g
+                if b not in cur or total > cur[b][0]:
+                    cur[b] = (total, a)
+        layers.append(cur)
+        if not cur:
+            break
+        if start in cur and cur[start][0] >= 0:
+            walk, v = [start], start
+            for j in range(k, 0, -1):
+                v = layers[j][v][1]
+                walk.append(v)
+            walks.append(walk[::-1])
+    return walks
+
+
+def _split(walk: list[str]) -> list[list[str]]:
+    """A closed walk (first module = last) as the loops it is made of, each without its
+    first module repeated."""
+    stack: list[str] = []
+    at: dict[str, int] = {}
+    loops = []
+    for v in walk:
+        if v in at:
+            i = at[v]
+            loops.append(stack[i:])
+            for u in stack[i:]:
+                del at[u]
+            del stack[i:]
+        at[v] = len(stack)
+        stack.append(v)
+    return loops
 
 
 # ------------------------------------------------------------------------ the card
