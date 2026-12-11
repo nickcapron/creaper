@@ -27,3 +27,7 @@ A hardware synth or effects device, played by creaper through the user's audio i
   create_hardware_track pair: add_program_change for the slot and add_midi_cc with every
   value of its CC snapshot at the part's first bar (the designed sound), then notes; shape the
   sound with the macro CCs, not new card trips.
+- Nothing about the ZOIA is confirmed on a pedal until its first card session:
+  zoia_probe(action="plan") lists the test batch; build, select, score and analyze run it, in
+  that tool's order. zoia_probe(action="select") also puts any slot and its CC snapshot under
+  the user's hands before a level check or an audition.

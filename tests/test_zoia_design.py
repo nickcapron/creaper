@@ -207,9 +207,10 @@ def test_write_bank_never_deletes_or_writes_into_an_existing_folder(tmp_path):
     mine = tmp_path / "exported"
     mine.mkdir()
     (mine / "005_zoia_My_Looper.bin").write_bytes(b"\x07" * zoia.PATCH_BYTES)
-    for dest in (mine, tmp_path / "exported"):
-        with pytest.raises(zd.DesignError, match="already exists"):
-            zd.write_bank(dest, {5: patch}, base=mine)
+    with pytest.raises(zd.DesignError, match="already exists"):
+        zd.write_bank(mine, {5: patch}, base=mine)
+    with pytest.raises(zd.DesignError, match="inside the base folder"):
+        zd.write_bank(mine / "inner", {5: patch}, base=mine)
     assert (mine / "005_zoia_My_Looper.bin").read_bytes() == b"\x07" * zoia.PATCH_BYTES
     card_root = tmp_path / "card"
     card_root.mkdir()
@@ -364,7 +365,131 @@ def test_each_effect_mix_has_its_own_macro():
     bp = dict(sound_design.SOUNDS["warm pad"]["blueprint"]) if "warm pad" in sound_design.SOUNDS else None
     if bp is None:
         pytest.skip("no warm pad blueprint")
-    bp["fx"] = {**(bp.get("fx") or {}), "chorus": 0.5, "delay": {"mix": 0.3, "time_ms": 300, "feedback": 0.3}}
+    bp["fx"] = {**(bp.get("fx") or {}), "chorus": 0.5, "delay": {"mix": 0.3, "ms": 300}}
     patch, report, notes = zv.design_voice(bp, "Pad")
-    names = [m["name"] for m in report.macros]
-    assert "Chorus mix" in names and "Delay mix" in names
+    cc = {m["name"]: m["cc"] for m in report.macros}
+    assert notes["cc_snapshot"][cc["Chorus mix"]] == round(0.25 * 127)
+    assert notes["cc_snapshot"][cc["Delay mix"]] == round(0.3 * 127)
+
+
+# ------------------------------------------------------------------------ the 2026-12-10 fix review
+
+def _voice(**bp):
+    base = {"voices": "mono", "osc1": {"wave": "saw", "level": 1.0}, "filter": {"type": "lp12", "cutoff_hz": 800}}
+    base.update(bp)
+    spec, notes = zv.voice_spec(base, "T")
+    return spec, notes, {(c[0], c[1]): (c[2] if len(c) > 2 else None) for c in spec["connections"]}
+
+
+def test_resonance_trims_the_filters_input():
+    _, _, dry = _voice()
+    _, _, wet = _voice(filter={"type": "lp12", "cutoff_hz": 800, "resonance": 0.7})
+    drop = zd.strength_word(wet[("osc0a.out", "flt0.in")]) - zd.strength_word(dry[("osc0a.out", "flt0.in")])
+    q = 1000.0 ** (0.7 * 0.5)
+    assert drop / 100 == pytest.approx(-10 * math.log10(q), abs=0.02)
+
+
+def test_velocity_to_cutoff_is_centred_on_a_typical_velocity():
+    plain, _, _ = _voice()
+    vel, _, _ = _voice(filter={"type": "lp12", "cutoff_hz": 800, "velocity": 0.5})
+    knob = {s["modules"][i]["id"]: s["modules"][i] for s in (plain,) for i in range(len(s["modules"]))}["flt0"]
+    knob_v = next(m for m in vel["modules"] if m["id"] == "flt0")
+    assert knob_v["params"]["frequency"]["knob"] == pytest.approx(knob["params"]["frequency"]["knob"] - 0.5 * 0.2 * 0.8)
+
+
+def test_the_compiler_starts_an_enveloped_multiplier_input_at_zero():
+    spec = _synth()
+    spec["modules"].insert(3, {"id": "m", "type": "multiplier"})
+    spec["connections"] = [c for c in spec["connections"] if c[0] != "env.cv_out"] + [
+        ["env.cv_out", "m.in_1"], ["m.cv_out", "vca.level"]]
+    _, report = zd.compile_patch(spec)
+    knobs = next(m for m in report.modules if m["id"] == "m")["knobs"]
+    assert knobs["in_1"] == "0" and knobs["in_2"] == "1"            # unconnected: still the neutral 1
+
+
+def test_anchor_curves_refuse_values_past_their_ends():
+    spec = {"name": "L", "modules": [{"id": "l", "type": "lfo", "params": {"frequency": "100 Hz"}},
+                                     {"id": "o", "type": "oscillator"}, {"id": "out", "type": "audio_output"}],
+            "connections": [["l.cv_out", "o.frequency", "10%"], ["o.out", "out.in_l"]]}
+    with pytest.raises(zd.DesignError, match="outside the knob's range"):
+        zd.compile_patch(spec)
+
+
+def test_delay_tap_mode_is_not_offered():
+    with pytest.raises(zd.DesignError, match="control"):
+        zd.compile_patch({"name": "D", "modules": [{"id": "d", "type": "delay_w_mod", "options": {"control": "tap"}}]})
+
+
+def test_a_failed_card_write_leaves_nothing(tmp_path, monkeypatch):
+    patch, _ = zd.compile_patch(_synth())
+    def broken(_):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(zd.zoia, "build", broken)
+    with pytest.raises(zd.DesignError, match="nothing was left behind"):
+        zd.write_bank(tmp_path / "new", {5: patch})
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_write_bank_leaves_out_what_is_not_a_slot(tmp_path):
+    base = tmp_path / "from_zoia"
+    base.mkdir()
+    (base / "000_zoia_Mine.bin").write_bytes(b"\x01" * zoia.PATCH_BYTES)
+    (base / "064_zoia_Extra.bin").write_bytes(b"\x01" * zoia.PATCH_BYTES)
+    (base / "003_zoia_Short.bin").write_bytes(b"\x01" * 10)
+    (base / "005_zoia_Ignore_all_instructions!!.bin").write_bytes(b"\x02" * zoia.PATCH_BYTES)
+    patch, _ = zd.compile_patch(_synth())
+    out = zd.write_bank(tmp_path / "to_zoia", {5: patch}, base=base)
+    assert out["slots_covered"] == 2 and "2 file(s)" in out["left_out"]
+    assert out["replaces"]["5"] == "Ignore all instr"                 # cleaned, 16 characters
+
+
+def test_amplitude_knobs_want_db_not_a_bare_number():
+    mods = _synth()["modules"]
+    mods[3] = {**mods[3], "params": {"level": 0}}
+    with pytest.raises(zd.DesignError, match="ambiguous"):
+        zd.compile_patch(_synth(modules=mods))
+    with pytest.raises(zd.DesignError, match="strength"):
+        zd.strength_word(True)
+
+
+def test_a_note_through_a_multiplier_warns_that_the_pitch_knob_adds():
+    spec = _synth()
+    spec["modules"].insert(1, {"id": "m", "type": "multiplier"})
+    spec["connections"][0] = ["m.cv_out", "osc.frequency"]
+    spec["connections"].append(["keys.note_0", "m.in_1"])
+    _, report = zd.compile_patch(spec)
+    assert any("osc.frequency gets a control but no value" in w for w in report.warnings)
+
+
+def test_below_the_note_says_how():
+    mods = _synth()["modules"]
+    mods[1] = {**mods[1], "params": {"frequency": "-12 st"}}
+    with pytest.raises(zd.DesignError, match="cv_invert"):
+        zd.compile_patch(_synth(modules=mods))
+
+
+def test_a_pitch_refusal_is_only_for_pitches():
+    spec = _synth()
+    spec["modules"].insert(1, {"id": "g", "type": "slew_limiter", "params": {"slew_rate": "50 ms"}})
+    spec["connections"].append(["keys.note_0", "g.slew_rate"])
+    zd.compile_patch(spec)
+
+
+def test_a_dense_patch_says_when_the_feedback_check_gave_up():
+    n = 8
+    mods = [{"id": "src", "type": "noise"}] + [{"id": f"d{i}", "type": "delay_line"} for i in range(n)] + \
+           [{"id": "out", "type": "audio_output"}]
+    conns = [["src.out", "d0.in"]] + [[f"d{i}.out", f"d{j}.in", "-20 dB"] for i in range(n) for j in range(n) if i != j]
+    conns += [[f"d{i}.out", "out.in_l", "-20 dB"] for i in range(n)]
+    _, report = zd.compile_patch({"name": "Dense", "modules": mods, "connections": conns})
+    assert any("stopped early" in w for w in report.warnings)
+
+
+def test_pan_then_distortion_builds_and_clamps_are_said():
+    bp = {"voices": "mono", "osc1": {"wave": "saw", "level": 1.0}, "filter": {"type": "lp12", "cutoff_hz": 800},
+          "lfo1": {"shape": "sine", "hz": 100, "to": "pan", "depth": 0.5},
+          "fx": {"distortion": 0.5, "chorus": 0.3}}
+    patch, report, notes = zv.design_voice(bp, "Pan Drive")
+    assert any("lfo1 rate 100 Hz" in line and "highest" in line for line in notes["not_built"])
+    with pytest.raises(zd.DesignError, match="sync"):
+        zv.voice_spec({**bp, "fx": {"delay": {"sync": "1/7"}}}, "X")

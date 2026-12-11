@@ -32,16 +32,25 @@ SYNC_BEATS = {"1/1": 4.0, "1/2": 2.0, "1/4": 1.0, "1/8": 0.5, "1/16": 0.25, "1/3
               "3/16": 0.75, "3/8": 1.5, "1/4t": 2 / 3, "1/8t": 1 / 3, "1/4d": 1.5, "1/8d": 0.75}
 
 
-RESERVED_CCS = {0, 32, 64, 60, 61, 62, 63}      # bank select, sustain pedal, the ZOIA's own
+HEADROOM_DB = 6.0
+SKIP_CCS = {0, 32, 64, 60, 61, 62, 63}      # bank select, sustain pedal, the ZOIA's own (60-63)
 
 
-def _knob(curve: str, value: float) -> float:
-    """Held to the knob's range on purpose: a blueprint can ask for less than the ZOIA's shortest time."""
-    return zm.knob(curve, value)
+def _knob(curve: str, value: float, said: list[str] | None = None, what: str = "") -> float:
+    """Held to the knob's range on purpose (a blueprint can ask for less than the ZOIA's
+    shortest time); with said, a line for not_built when it had to be."""
+    raw = zm.CURVES[curve].to_knob(value)
+    k = zm.knob(curve, value)
+    shortest = curve == "time60" and raw < k          # "as fast as it goes" is what a 0 ms time means
+    if said is not None and abs(raw - k) > 1e-6 and not shortest:
+        unit = zm.CURVES[curve].unit
+        said.append(f"{what} {value:g} {unit}: built at {zm.CURVES[curve].from_knob(k):.3g} {unit}, the ZOIA's "
+                    f"{'lowest' if raw < k else 'highest'}".replace("  ", " "))
+    return k
 
 
-def _k(curve: str, value: float) -> dict:
-    return {"knob": _knob(curve, value)}
+def _k(curve: str, value: float, said: list[str] | None = None, what: str = "") -> dict:
+    return {"knob": _knob(curve, value, said, what)}
 
 
 def _pct(fraction: float) -> str:
@@ -56,10 +65,12 @@ def _sync_hz(sync: str, bpm: float) -> float:
     return bpm / 60.0 / beats
 
 
-def _env_params(env: dict | None, default: dict) -> dict:
+def _env_params(env: dict | None, default: dict, said: list[str] | None = None, what: str = "") -> dict:
     e = {**default, **(env or {})}
-    return {"attack": _k("time60", float(e["attack_ms"])), "decay": _k("time60", float(e["decay_ms"])),
-            "sustain": {"knob": min(max(float(e["sustain"]), 0.0), 1.0)}, "release": _k("time60", float(e["release_ms"]))}
+    return {"attack": _k("time60", float(e["attack_ms"]), said, f"{what} attack"),
+            "decay": _k("time60", float(e["decay_ms"]), said, f"{what} decay"),
+            "sustain": {"knob": min(max(float(e["sustain"]), 0.0), 1.0)},
+            "release": _k("time60", float(e["release_ms"]), said, f"{what} release")}
 
 
 def voice_spec(blueprint: dict, name: str, voices: int | None = None, midi_channel: int = 1,
@@ -120,19 +131,27 @@ def voice_spec(blueprint: dict, name: str, voices: int | None = None, midi_chann
                "bandpass_output": "on" if out_name == "bandpass" else "off"}
     key_track = float(flt.get("key_track") or 0.0)
     cutoff = float(flt.get("cutoff_hz", 20000 if not flt else 2000))
-    cut_knob = _knob("freq", cutoff) - key_track * (KEY_TRACK_NOTE - 21) / 120.0
+    cut_knob = _knob("freq", cutoff, skipped, "cutoff") - key_track * (KEY_TRACK_NOTE - 21) / 120.0
+    if vel_flt:
+        cut_knob -= vel_flt * 0.2 * 0.8      # the designed cutoff at a typical velocity (100), not at 0
     if cut_knob < 0:
-        skipped.append(f"cutoff {cutoff:.0f} Hz with key tracking {key_track} needs a knob below 0: set at its lowest")
+        skipped.append(f"cutoff {cutoff:.0f} Hz with key tracking {key_track} and velocity {vel_flt} needs a knob "
+                       f"below 0: set at its lowest")
         cut_knob = 0.0
-    res_knob = min(float(flt.get("resonance") or 0.0), 1.0) * 0.5      # resonance 1.0 = Q 32: near self-oscillation
+    resonance = float(flt.get("resonance") or 0.0)
+    if resonance > 1.0:
+        skipped.append(f"resonance {resonance:g}: built at 1.0, the most creaper uses")
+    res_knob = min(resonance, 1.0) * 0.5      # resonance 1.0 = Q 32: near self-oscillation
     # an SV filter's peak rises about as Q: take half of that off the input so resonant sounds don't jump in level
     res_trim = 10 ** (-0.5 * 20 * math.log10(1000.0 ** res_knob) / 20)
-    if vel_flt:
-        cut_knob = max(cut_knob - vel_flt * 0.2 * 0.8, 0.0)   # the designed cutoff at a typical velocity (100), not at 0
+    # and headroom: a full-scale oscillator through a filter's peak runs up to +6 dB over (measured on the twin);
+    # the output makes it back up, so the patch's level is unchanged and nothing between modules goes over
+    res_trim *= 10 ** (-HEADROOM_DB / 20)
     env_oct = float(flt.get("env_octaves") or 0.0)
-    amp_env = _env_params(bp.get("amp_env"), {"attack_ms": 2, "decay_ms": 300, "sustain": 1.0, "release_ms": 120})
-    fenv = _env_params(bp.get("filter_env"), {"attack_ms": 2, "decay_ms": 300, "sustain": 0.0, "release_ms": 120}) \
-        if env_oct else None
+    amp_env = _env_params(bp.get("amp_env"), {"attack_ms": 2, "decay_ms": 300, "sustain": 1.0, "release_ms": 120},
+                          skipped, "amp")
+    fenv = _env_params(bp.get("filter_env"), {"attack_ms": 2, "decay_ms": 300, "sustain": 0.0, "release_ms": 120},
+                       skipped, "filter") if env_oct else None
     penv = bp.get("pitch_env")
     glide = float(bp.get("glide_ms") or 0.0)
     if glide and n > 1 and mode != "unison":
@@ -155,7 +174,7 @@ def voice_spec(blueprint: dict, name: str, voices: int | None = None, midi_chann
     for v in range(n):
         note = f"keys.note_{v}"
         if glide and (n == 1 or mode == "unison"):
-            mods.append({"id": f"glide{v}", "type": "slew_limiter", "params": {"slew_rate": _k("time60", glide)}})
+            mods.append({"id": f"glide{v}", "type": "slew_limiter", "params": {"slew_rate": _k("time60", glide, skipped, "glide")}})
             conns.append([note, f"glide{v}.cv_in"])
             note = f"glide{v}.cv_out"
         detune = 0.0
@@ -242,7 +261,7 @@ def voice_spec(blueprint: dict, name: str, voices: int | None = None, midi_chann
             semis = float(penv["semitones"])
             mods.append({"id": f"penv{v}", "type": "adsr",
                          "options": {"sustain_release": "off"},
-                         "params": {"attack": {"knob": 0.0}, "decay": _k("time60", float(penv.get("decay_ms", 120)))}})
+                         "params": {"attack": {"knob": 0.0}, "decay": _k("time60", float(penv.get("decay_ms", 120)), skipped, "pitch envelope decay")}})
             conns.append([f"keys.gate_{v}", f"penv{v}.gate"])
             src = f"penv{v}.cv_out"
             if semis < 0:
@@ -269,10 +288,22 @@ def voice_spec(blueprint: dict, name: str, voices: int | None = None, midi_chann
         if not lfo or not float(lfo.get("depth") or 0) and not (lname == "lfo1" and osc1.get("pwm")):
             continue
         hz = _sync_hz(lfo["sync"], bpm) if lfo.get("sync") else float(lfo.get("hz", 1.0))
+        depth, to = float(lfo.get("depth") or 0), lfo.get("to", "pitch")
+        pwm_here = lname == "lfo1" and bool(osc1.get("pwm")) and bool(duty_targets)
+        if to not in ("pitch", "cutoff", "amp", "width", "pan"):
+            skipped.append(f"{lname} to {to}: not built on the ZOIA")
+            if not pwm_here:
+                continue
+        elif to == "width" and not duty_targets:
+            skipped.append(f"{lname} to width: osc1 is not a pulse")
+            continue
+        elif to == "pan" and any(m["id"] == "pan" for m in mods):
+            skipped.append(f"{lname} to pan: one LFO already pans the voice")
+            if not pwm_here:
+                continue
         mods.append({"id": lname, "type": "lfo",
                      "options": {"waveform": LFO_SHAPES.get(lfo.get("shape", "triangle"), "triangle"), "output": "-1..1"},
-                     "params": {"frequency": _k("rate40", hz)}})
-        depth, to = float(lfo.get("depth") or 0), lfo.get("to", "pitch")
+                     "params": {"frequency": _k("rate40", hz, skipped, f"{lname} rate")}})
         if to == "pitch":
             for o in oscs:
                 conns.append([f"{lname}.cv_out", f"{o}.frequency", _pct(depth / 120.0)])
@@ -284,19 +315,12 @@ def voice_spec(blueprint: dict, name: str, voices: int | None = None, midi_chann
             mods[[m["id"] for m in mods].index("bus")]["params"]["level"] = {"knob": 1.0 - depth}
             conns.append([f"{lname}.cv_out", "bus.level", _pct(depth)])
         elif to == "width":
-            if not duty_targets:
-                skipped.append(f"{lname} to width: osc1 is not a pulse")
             for d in duty_targets:
                 conns.append([f"{lname}.cv_out", d, _pct(depth * 0.45)])
-        elif to == "pan":
-            if any(m["id"] == "pan" for m in mods):
-                skipped.append(f"{lname} to pan: one LFO already pans the voice")
-                continue
+        elif to == "pan" and not any(m["id"] == "pan" for m in mods):
             mods.append({"id": "pan", "type": "audio_panner"})
             conns += [[head, "pan.in"], [f"{lname}.cv_out", "pan.pan", _pct(depth * 0.5)]]
             head, stereo = "pan", True
-        else:
-            skipped.append(f"{lname} to {to}: not built on the ZOIA")
         if lname == "lfo1" and osc1.get("pwm") and to != "width":
             for d in duty_targets:
                 conns.append([f"{lname}.cv_out", d, _pct(float(osc1["pwm"]) * 0.45)])
@@ -307,9 +331,9 @@ def voice_spec(blueprint: dict, name: str, voices: int | None = None, midi_chann
     if fx.get("distortion"):
         if stereo:
             skipped.append("distortion after a stereo pan: left side only")
-        mods.append({"id": "drive", "type": "od_distortion", "params": {"input_gain": 14.0, "output_gain": -10.0}})
+        mods.append({"id": "drive", "type": "od_distortion", "params": {"input_gain": 14.0, "output_gain": "-10 dB"}})
         conns.append([_mono(head), "drive.in"])
-        head = "drive.out"
+        head, stereo = "drive.out", False
     if fx.get("phaser"):
         skipped.append("phaser: not in creaper's ZOIA catalogue yet (its blocks aren't confirmed)")
     cho = float(fx.get("chorus") or fx.get("ensemble") or 0.0)
@@ -324,11 +348,13 @@ def voice_spec(blueprint: dict, name: str, voices: int | None = None, midi_chann
         fx_mix_targets.append(("Chorus mix", "chorus.mix", min(cho, 1.0) * 0.5))
     dly = fx.get("delay")
     if dly:
-        ms = float(dly["ms"]) if "ms" in dly else 60000.0 / bpm * SYNC_BEATS.get(str(dly.get("sync", "1/4")), 1.0)
+        ms = float(dly["ms"]) if "ms" in dly else 1000.0 / _sync_hz(dly.get("sync", "1/4"), bpm)
+        if not 62.5 <= ms <= 2000.0:
+            skipped.append(f"delay {ms:.0f} ms: built at {min(max(ms, 62.5), 2000.0):.0f} ms, the ZOIA's Delay w/Mod range")
         mix = float(dly.get("mix", 0.2))
         mods.append({"id": "delay", "type": "delay_w_mod",
                      "options": {"channels": "stereo" if stereo else "1in->2out"},
-                     "params": {"delay_time": min(max(ms, 62.5), 2000.0), "feedback": -9.0, "mix": mix,
+                     "params": {"delay_time": min(max(ms, 62.5), 2000.0), "feedback": "-9 dB", "mix": mix,
                                 "mod_depth": 0.05}})
         if stereo:
             conns += [[f"{head}.out_l", "delay.in_l"], [f"{head}.out_r", "delay.in_r"]]
@@ -336,7 +362,7 @@ def voice_spec(blueprint: dict, name: str, voices: int | None = None, midi_chann
             conns.append([_mono(head), "delay.in_l"])
         head, stereo = "delay", True
         fx_mix_targets.append(("Delay mix", "delay.mix", mix))
-    mods.append({"id": "out", "type": "audio_output", "params": {"gain": -6.0}})
+    mods.append({"id": "out", "type": "audio_output", "params": {"gain": f"{HEADROOM_DB - 6.0:g} dB"}})
     if stereo:
         conns += [[f"{head}.out_l", "out.in_l"], [f"{head}.out_r", "out.in_r"]]
     else:
@@ -350,7 +376,7 @@ def voice_spec(blueprint: dict, name: str, voices: int | None = None, midi_chann
         nonlocal cc
         if not targets:
             return
-        while cc in RESERVED_CCS:
+        while cc in SKIP_CCS:
             cc += 1
         if cc > 119:
             skipped.append(f"macro {label}: no CC left under 120 (start the macros lower)")
@@ -364,7 +390,8 @@ def voice_spec(blueprint: dict, name: str, voices: int | None = None, midi_chann
     cut_targets = [(f"{f}.frequency", "freq", max(cut_knob - 0.25, 0.0), min(cut_knob + 0.25, 1.0), cut_knob)
                    for f in dict.fromkeys(filters_first + filters_last)]
     macro("Cutoff", cut_targets)
-    macro("Resonance", [(f"{f}.resonance", "q1000", 0.0, 0.55, res_knob) for f in filters_last])
+    # top at Q 22: past that the level climbs more than the input trim allows for
+    macro("Resonance", [(f"{f}.resonance", "q1000", 0.0, max(0.45, res_knob + 0.01), res_knob) for f in filters_last])
     a = amp_env["attack"]["knob"]
     macro("Attack", [(f"{e}.attack", "time60", 0.0, 0.8, a) for e in amp_envs])
     r = amp_env["release"]["knob"]

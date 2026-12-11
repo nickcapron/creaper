@@ -89,6 +89,8 @@ def strength_word(value: Any) -> int:
     """A connection strength as stored: 10000 = 0 dB (100 %), 100 steps a dB."""
     if value is None:
         db = 0.0
+    elif isinstance(value, bool):
+        raise DesignError(f"connection strength {value!r}: say '-6 dB' or '50%'")
     elif isinstance(value, (int, float)):
         db = float(value)
     else:
@@ -147,13 +149,20 @@ def knob_value(block: zm.Block, value: Any, what: str, played: bool = False) -> 
     if curve is not None and curve.unit == "":
         curve = None                      # a plain 0-1 knob: numbers are positions, '40%' too
     pitch = block.curve == "freq"
-    if played and isinstance(value, (int, float)) and not isinstance(value, bool):
+    number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    if played and pitch and number:
         raise DesignError(f"{what}: a MIDI note drives this pitch, so a number would add to it; give an offset "
                           f"like '+12 st' or {{'knob': 0}}")
+    if number and block.curve in AMPLITUDE_CURVES:
+        raise DesignError(f"{what}: say '-6 dB' (or '0 dB' for unity) or {{'knob': 0}} for closed; a bare {value!r} "
+                          f"is ambiguous here (0 would be 0 dB, full open)")
     if isinstance(value, dict):
         if set(value) != {"knob"}:
             raise DesignError(f"{what}: a dict value is {{'knob': 0..1}}")
-        k = float(value["knob"])
+        try:
+            k = float(value["knob"])
+        except (TypeError, ValueError):
+            raise DesignError(f"{what}: {{'knob': ...}} takes a number 0..1") from None
     elif isinstance(value, bool):
         k = 1.0 if value else 0.0
     elif isinstance(value, (int, float)):
@@ -165,8 +174,12 @@ def knob_value(block: zm.Block, value: Any, what: str, played: bool = False) -> 
             amount, unit = float(t.group(1)), t.group(2).lower()
             semis = amount * (12 if unit.startswith("oct") else 1)
             if not played:
-                raise DesignError(f"{what}: {text} is an offset from a played note, and no MIDI note drives this pitch; "
-                                  f"give a note name (A2) or a frequency")
+                raise DesignError(f"{what}: {text} is an offset from a played note, and no MIDI note drives this knob "
+                                  f"at full strength; give a note name (A2) or a frequency")
+            if semis < 0:
+                raise DesignError(f"{what}: {text} is below the played note, and the knob starts at it. Add a "
+                                  f"cv_invert with params {{'cv_in': {{'knob': {-semis / 120:.4f}}}}} (0.1 an octave) "
+                                  f"and connect its cv_out to this block: it sends the negative of its knob")
             k = semis / 120.0          # with a note on the input the knob adds to it: 0.1 an octave
         elif _NOTE.match(text):
             if not pitch:
@@ -208,6 +221,7 @@ def describe_knob(block: zm.Block, k: float) -> str:
 
 # ------------------------------------------------------------------------ the compiler
 
+AMPLITUDE_CURVES = {"amp", "outgain"}       # a bare 0 here would read as 0 dB: full open
 PASS_THROUGH = {"slew_limiter", "cv_filter", "cv_delay", "sample_and_hold", "quantizer"}   # CV in -> same CV out
 SOURCES = {"oscillator", "noise", "audio_input"}       # make sound whatever their inputs
 
@@ -384,7 +398,9 @@ def compile_patch(spec: dict) -> tuple[zoia.Patch, Report]:
         knobs = {b.id: b.default for b in mt.params(options)}
         placed[mid] = _Placed(mid, mt, options, knobs, label, int(color))
         if "page" in m:
-            pinned[mid] = int(m["page"])
+            if isinstance(m["page"], bool) or not isinstance(m["page"], int) or not 0 <= m["page"] <= 63:
+                raise DesignError(f"module {mid}: page {m['page']!r} (a number 0-63)")
+            pinned[mid] = m["page"]
         if mt.verified != "F":
             report.unverified.append(f"{mid}: {mt.name} is not yet checked against real patches ({mt.verified})")
         for opt, byte in zip(mt.options, options):
@@ -396,7 +412,6 @@ def compile_patch(spec: dict) -> tuple[zoia.Patch, Report]:
 
     # connections
     conns: list[tuple[_Placed, zm.Block, _Placed, zm.Block, int]] = []
-    played: set[tuple[str, int]] = set()      # (module, block) a MIDI note output drives
     for i, c in enumerate(spec.get("connections") or []):
         if not isinstance(c, (list, tuple)) or len(c) not in (2, 3):
             raise DesignError(f"connection {i}: [from, to] or [from, to, strength]")
@@ -437,6 +452,10 @@ def compile_patch(spec: dict) -> tuple[zoia.Patch, Report]:
         p = placed[mid]
         if (mid, bid) in played or p.mt.key == "multiplier":
             p.knobs[bid] = 0.0
+        elif p.mt.key == "oscillator" and p.mt.block(p.options, "frequency").id == bid:
+            report.warnings.append(f"{mid}.frequency gets a control but no value: its default "
+                                   f"({describe_knob(p.mt.block(p.options, 'frequency'), p.knobs[bid])}) adds to it. "
+                                   f"A note at full strength starts it at the note; otherwise set it")
 
     # macros: MIDI CC In -> targets
     mods = list(placed.values())
@@ -475,7 +494,7 @@ def compile_patch(spec: dict) -> tuple[zoia.Patch, Report]:
         targets = []
         seen_targets: set[str] = set()
         for t in mac["to"]:
-            if not isinstance(t, dict) or "target" not in t or "to" not in t:
+            if not isinstance(t, dict) or not isinstance(t.get("target"), str) or "to" not in t:
                 raise DesignError(f"macro {mname}: each target is {{'target': 'id.block', 'from': v, 'to': v}}")
             if t["target"] in seen_targets:
                 raise DesignError(f"macro {mname} names {t['target']} twice")
@@ -496,6 +515,8 @@ def compile_patch(spec: dict) -> tuple[zoia.Patch, Report]:
                     inv_mt = zm.module_type("cv_invert")
                     inv_opts = zm.option_bytes(inv_mt, None)
                     ikey = key + "_inv"
+                    while ikey in placed:
+                        ikey += "_"
                     inv = _Placed(ikey, inv_mt, inv_opts, {b.id: b.default for b in inv_mt.params(inv_opts)},
                                   _label(mname[:12] + " inv"), COLOR_IDS["white"])
                     placed[ikey] = inv
@@ -563,9 +584,6 @@ def _check(mods: list[_Placed], conns: list, report: Report) -> None:
         if sb.kind == "audio_out" and db_.kind == "audio_in":
             audio_edges.setdefault(src.id, []).append((dst.id, word))
             into.setdefault((dst.id, db_.id), []).append(word)
-        if sb.kind == "cv_out" and db_.kind == "audio_in":
-            report.warnings.append(f"{src.id}.{sb.name} (control) goes into {dst.id}.{db_.name} (audio): "
-                                   f"it is heard as a click or DC, not a sound")
 
     outputs = [p.id for p in mods if p.mt.key == "audio_output"]
     if not outputs:
@@ -625,6 +643,9 @@ def _check(mods: list[_Placed], conns: list, report: Report) -> None:
             gain = sum(_db(w) for _, w in loop)
             if key not in loudest or gain > loudest[key][0]:
                 loudest[key] = (gain, " > ".join([m] + [n for n, _ in loop]))
+    if budget[0] < 0:
+        report.warnings.append("feedback check stopped early: the patch has too many audio paths to follow all of "
+                               "them. Check its loops by hand (each loop's connections should add to below 0 dB)")
     for gain, path in loudest.values():
         if gain >= 0:
             report.warnings.append(f"feedback loop {path} at {gain:+.1f} dB of connections: below 0 dB, with a filter "
@@ -633,13 +654,18 @@ def _check(mods: list[_Placed], conns: list, report: Report) -> None:
 
 # ------------------------------------------------------------------------ the card
 
-def base_slots(base: str | Path) -> dict[int, Path]:
-    """The patch files in a folder the ZOIA exported, by slot (an empty slot's file too)."""
+def base_slots(base: str | Path, ignored: list[str] | None = None) -> dict[int, Path]:
+    """The patch files in a folder the ZOIA exported, by slot (an empty slot's file too).
+    Files for slots past 63, or not 32 KB, are left out (named in ignored)."""
     out: dict[int, Path] = {}
     for f in sorted(Path(base).glob("*.bin")):
         m = zoia.FILE_NAME.match(f.name)
         if m:
             slot = int(m.group(1))
+            if slot > 63 or f.stat().st_size != zoia.PATCH_BYTES:
+                if ignored is not None:
+                    ignored.append(_label(f.name))
+                continue
             if slot in out:
                 raise DesignError(f"{base} has two files for slot {slot} ({out[slot].name}, {f.name}): export again "
                                   f"into an empty folder")
@@ -660,7 +686,7 @@ def write_bank(dest: str | Path, patches: dict[int, zoia.Patch], base: str | Pat
     import tempfile
     dest = Path(dest)
     for slot in patches:
-        if not 0 <= slot <= 63:
+        if not isinstance(slot, int) or not 0 <= slot <= 63:
             raise DesignError(f"slot {slot}: the ZOIA has slots 0-63")
     if dest.exists():
         raise DesignError(f"{dest} already exists: give a new folder name (creaper never writes into an existing "
@@ -671,18 +697,22 @@ def write_bank(dest: str | Path, patches: dict[int, zoia.Patch], base: str | Pat
         base = Path(base)
         if not base.is_dir():
             raise DesignError(f"{base} is not a folder")
-        if base.resolve() == dest.resolve():
-            raise DesignError("dest is the base folder: write to a new folder")
-        copies = base_slots(base)
+        if base.resolve() == dest.resolve() or base.resolve() in dest.resolve().parents:
+            raise DesignError("dest is inside the base folder: write the new folder somewhere else (the card's root)")
+        ignored: list[str] = []
+        copies = base_slots(base, ignored)
         if not copies:
             raise DesignError(f"{base} holds no exported patches (files like 012_zoia_Name.bin): it should be the "
                               f"folder the ZOIA wrote with Config > Patches to SD")
         for slot in patches:
             if slot in copies:
                 m = zoia.FILE_NAME.match(copies[slot].name)
-                replaced[slot] = (m.group(2) if m else copies[slot].stem) or "(empty)"
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    work = Path(tempfile.mkdtemp(prefix=f".{dest.name}-", dir=dest.parent))
+                replaced[slot] = _label(m.group(2) if m else copies[slot].stem) if (m and m.group(2)) else "(empty)"
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        work = Path(tempfile.mkdtemp(prefix=f".{dest.name}-", dir=dest.parent))
+    except OSError as e:
+        raise DesignError(f"can't write in {dest.parent}: {e.strerror or e} (is the card in?)") from None
     try:
         for slot, f in copies.items():
             if slot not in patches:
@@ -695,6 +725,9 @@ def write_bank(dest: str | Path, patches: dict[int, zoia.Patch], base: str | Pat
         if manifest is not None:
             (work / "creaper.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         work.rename(dest)
+    except OSError as e:
+        shutil.rmtree(work, ignore_errors=True)
+        raise DesignError(f"writing {dest} failed, nothing was left behind: {e.strerror or e}") from None
     except BaseException:
         shutil.rmtree(work, ignore_errors=True)
         raise
@@ -702,6 +735,8 @@ def write_bank(dest: str | Path, patches: dict[int, zoia.Patch], base: str | Pat
                            "slots_covered": len(set(copies) | set(patches))}
     if replaced:
         out["replaces"] = {str(k): v for k, v in sorted(replaced.items())}
+    if base is not None and ignored:
+        out["left_out"] = f"{len(ignored)} file(s) not for slots 0-63 or not 32 KB: " + ", ".join(ignored[:5])
     if base is None:
         out["warning"] = ("only the new patches are in this folder: the ZOIA imports a whole folder, and may clear "
                           "slots it has no file for. Export the unit's patches first and pass that folder as base")
