@@ -34,6 +34,7 @@ import numpy as np
 
 from . import zoia_design as zd
 from . import zoia_voice as zv
+from .zoia_judge import WITHOUT_SNAPSHOT
 
 KIND = "fm"
 POLY_VOICES = 4
@@ -398,7 +399,8 @@ def check(s: dict, n: int, play: list[list]) -> dict:
         late = attack_s + min(2.0 * float(ienv["decay_ms"]), 0.6 * float(aenv["decay_ms"])) / 1000
     else:
         late = min(attack_s + 2.5 * float(ienv["decay_ms"]) / 1000, hold - 0.05)
-    late = max(late, early + 0.06)
+    late = round(max(late, early + 0.06), 3)
+    early = round(early, 3)
     phases = [i * math.pi / 8 for i in range(16)]
 
     def centroid_range(t: float) -> list[float]:
@@ -407,33 +409,32 @@ def check(s: dict, n: int, play: list[list]) -> dict:
         return [round(min(values) * 0.85, 3), round(max(values) * 1.15, 3)]
 
     per_voice = -20 * math.log10(n) if n > 1 else 0.0
-    singles = play[:3]
     rise = 0.88 * max(float(aenv["attack_ms"]), 1.33)       # a straight attack passes 2 % to 90 % in 88 % of its time
+    # names are zoia_judge's: '@first' the first note, '@#1' the second single note, '@#3' the chord's
+    # first note (its window runs to the extra note); centroid_over_f0 gives its moments (s after the note)
     out: dict[str, Any] = {
-        "how": "render play (or print it) and measure: peak_dbfs_one_note over the first note until the second; "
-               "peak_dbfs_chord over the chord until the extra note; cents_off on the partial within 3 % of each "
-               "single note, from 50 ms after it starts to its end; centroid_over_f0 (zoia_fm.centroid_over_f0) "
-               "of the second note in 50 ms windows centred the given seconds after it starts; on the first note's "
-               "level (zoia_fm.level: the peak over each period), attack_ms from 2 % to 90 % of its top, and "
-               "the decay (from the top) or release (from the note's end) to -20 dB. zoia_fm.measure does all of "
-               "this and zoia_fm.within compares",
-        "peak_dbfs_one_note": [round(per_voice - 1.5, 1), round(per_voice + 0.5, 1)],
-        "peak_dbfs_chord": [round(per_voice - 0.5, 1), 0.0],
-        "cents_off": {_note_name(p[0]): [-5.0, 5.0] for p in singles},
-        "centroid_over_f0": {"early": centroid_range(early), "late": centroid_range(late)},
-        "centroid_window_s": {"early": round(early, 3), "late": round(late, 3)},
-        "attack_ms": [round(max(0.0, rise * 0.7 - 3.0), 1), round(rise * 1.3 + 4.0, 1)],
-        "before_snapshot": {"centroid_over_f0": [0.95, 1.1],
-                            "what": "no CCs: the Index macro sits at 0, a plain sine at the note"},
-        "voices": n,
+        "how": "render play (or print it) and judge it in zoia_judge's names: audition(patch, cc_snapshot, play, "
+               "check=check) then judge(result, check). '@first' is the first note, '@#1' the second, '@#3' the "
+               "chord (the fourth note of play, read until the extra note); centroid_over_f0 is the centroid over "
+               "the note in 50 ms around each at_s after it starts; 'without_snapshot.' is read on the render "
+               "with no CCs. zoia_fm.measure reads the same names from one render and zoia_fm.within compares",
+        "peak_dbfs@first": [round(per_voice - 1.5, 1), round(per_voice + 0.5, 1)],
+        "peak_dbfs@#3": [round(per_voice - 0.5, 1), 0.0],
+        **{f"cents_off@#{i}": [-5.0, 5.0] for i in range(3)},
+        "centroid_over_f0@#1": {"at_s": [round(early, 3), round(late, 3)],
+                                "range": [centroid_range(early), centroid_range(late)]},
+        "attack_ms@first": [round(max(0.0, rise * 0.7 - 3.0), 1), round(rise * 1.3 + 4.0, 1)],
+        f"{WITHOUT_SNAPSHOT}centroid_over_f0@#1": {"at_s": [round(early, 3)], "range": [[0.95, 1.1]]},
+        "without_snapshot_is": "no CCs: the Index macro sits at 0, a plain sine at the note",
+        "stolen_notes": 1,
         "steals": f"the note after the {n}-note chord takes the oldest voice: the chord's root ({_note_name(play[3][0])}) stops",
     }
     if one_shot:
         d = float(aenv["decay_ms"])
-        out["decay_to_minus_20_db_ms"] = [round(d * 0.8, 1), round(d * 1.25 + 5, 1)]
+        out["decay_to_minus_20_db_ms@first"] = [round(d * 0.8, 1), round(d * 1.25 + 5, 1)]
     else:
         r = float(aenv["release_ms"])
-        out["release_to_minus_20_db_ms"] = [round(r * 0.8, 1), round(r * 1.25 + 5, 1)]
+        out["tail_ms@first"] = [round(r * 0.8, 1), round(r * 1.25 + 5, 1)]
     return out
 
 
@@ -443,45 +444,44 @@ def _note_name(number: int) -> str:
 
 
 def measure(audio: np.ndarray, fs: float, play: list[list], check_: dict) -> dict:
-    """The numbers check() names, from a render or print of play (left channel), so the
-    two can be compared with within()."""
+    """The numbers check() names, in its names, from a render or print of play (left
+    channel), so the two can be compared with within(). zoia_judge.audition reads the
+    same names its own way."""
     from . import zoia_probe as zp
     x = audio[:, 0] if audio.ndim == 2 else audio
     at = lambda t: int(round(t * fs))                       # noqa: E731
     first, second = play[0], play[1]
     chord_at = play[3][2]
-    n = int(check_["voices"])
+    n = len(play) - 4                                       # three singles, the chord, the note that steals
     out: dict[str, Any] = {}
     one = x[at(first[2]):at(second[2])]
-    out["peak_dbfs_one_note"] = round(zp._db(np.abs(one).max()), 2)
-    out["peak_dbfs_chord"] = round(zp._db(np.abs(x[at(chord_at):at(play[3 + n][2])]).max()), 2)
-    cents = {}
-    for note, _, start, length in play[:3]:
+    out["peak_dbfs@first"] = round(zp._db(np.abs(one).max()), 2)
+    out["peak_dbfs@#3"] = round(zp._db(np.abs(x[at(chord_at):at(play[3 + n][2])]).max()), 2)
+    for i, (note, _, start, length) in enumerate(play[:3]):
         want = _hz(note)
         hz = zp.pitch_hz(x[at(start + 0.05):at(start + length)], fs, want * 0.97, want * 1.03)
-        cents[_note_name(note)] = None if hz is None else round(1200 * math.log2(hz / want), 2)
-    out["cents_off"] = cents
+        out[f"cents_off@#{i}"] = None if hz is None else round(1200 * math.log2(hz / want), 2)
     f0 = _hz(second[0])
-    out["centroid_over_f0"] = {
-        k: (lambda c: None if c is None else round(c, 3))(
+    out["centroid_over_f0@#1"] = [
+        (lambda c: None if c is None else round(c, 3))(
             centroid_over_f0(x[at(second[2] + t - 0.025):at(second[2] + t + 0.025)], fs, f0))
-        for k, t in check_["centroid_window_s"].items()}
+        for t in check_["centroid_over_f0@#1"]["at_s"]]
     env, lag = level(one, fs, _hz(first[0]))
     top = float(env.max())
     ms = lambda samples: round(samples / fs * 1000, 2)       # noqa: E731
     first_at = lambda mask: int(np.argmax(mask)) if mask.any() else None      # noqa: E731
     a, b = first_at(env >= 0.02 * top), first_at(env >= 0.9 * top)
-    out["attack_ms"] = None if a is None or b is None else ms(b - a)
-    if "decay_to_minus_20_db_ms" in check_:
+    out["attack_ms@first"] = None if a is None or b is None else ms(b - a)
+    if "decay_to_minus_20_db_ms@first" in check_:
         i0 = first_at(env >= 0.97 * top)
         i1 = None if i0 is None else first_at(env[i0:] <= 0.1 * top)
         # the window reaches lag ahead at the top and lag behind on the way down
-        out["decay_to_minus_20_db_ms"] = None if i1 is None else ms(i1 - 2 * lag)
+        out["decay_to_minus_20_db_ms@first"] = None if i1 is None else ms(i1 - 2 * lag)
     else:
         off = at(first[3])
         ref = float(env[max(off - lag, 0)])
         i1 = first_at(env[off:] <= 0.1 * ref)
-        out["release_to_minus_20_db_ms"] = None if i1 is None else ms(i1 - lag)
+        out["tail_ms@first"] = None if i1 is None else ms(i1 - lag)
     return out
 
 
@@ -495,7 +495,8 @@ def level(x: np.ndarray, fs: float, f0: float) -> tuple[np.ndarray, int]:
 
 
 def within(measured: dict, check_: dict) -> list[str]:
-    """Each measured number outside its range in check, as a line (empty: all inside)."""
+    """Each measured number outside its range in check, as a line (empty: all inside). A
+    check with places ({"at_s": [...], "range": [...]}) is held per place."""
     bad = []
 
     def one(name: str, value: Any, rng: Any) -> None:
@@ -504,9 +505,9 @@ def within(measured: dict, check_: dict) -> list[str]:
                 bad.append(f"{name}: {value} (want {rng[0]} to {rng[1]})")
     for key, value in measured.items():
         rng = check_.get(key)
-        if isinstance(value, dict) and isinstance(rng, dict):
-            for sub, v in value.items():
-                one(f"{key}.{sub}", v, rng.get(sub))
+        if isinstance(value, list) and isinstance(rng, dict) and isinstance(rng.get("range"), list):
+            for t, v, r in zip(rng.get("at_s", []), value, rng["range"]):
+                one(f"{key} at {t} s", v, r)
         else:
             one(key, value, rng)
     return bad

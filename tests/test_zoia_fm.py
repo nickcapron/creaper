@@ -13,6 +13,7 @@ from scipy.signal.windows import blackmanharris
 from creaper import zoia
 from creaper import zoia_design as zd
 from creaper import zoia_fm as fm
+from creaper import zoia_judge as zj
 from creaper import zoia_probe as zp
 from creaper import zoia_twin as zt
 from creaper import zoia_voice as zv
@@ -185,10 +186,10 @@ def test_the_snapshot_gives_the_designed_sound_and_no_snapshot_a_duller_one():
     play = fm.fm_spec("fm bell")[1]["play"]
     with_snap, _, notes = _render("fm bell", play, free_running=False)
     without, _, _ = _render("fm bell", play, snapshot=False, free_running=False)
-    t = play[1][2] + notes["check"]["centroid_window_s"]["early"]
+    t = play[1][2] + notes["check"]["centroid_over_f0@#1"]["at_s"][0]
     designed = _centroid(_span(with_snap, t - 0.025, t + 0.025), play[1][0])
     dull = _centroid(_span(without, t - 0.025, t + 0.025), play[1][0])
-    lo, hi = notes["check"]["before_snapshot"]["centroid_over_f0"]
+    lo, hi = notes["check"]["without_snapshot.centroid_over_f0@#1"]["range"][0]
     assert lo <= dull <= hi
     assert designed > 2 * dull
 
@@ -235,6 +236,9 @@ def test_every_sound_measures_inside_its_own_check(name, free_running):
                               clip=False)
     measured = fm.measure(audio, FS, notes["play"], notes["check"])
     assert fm.within(measured, notes["check"]) == []
+    # the judge reads the same check its own way, every line of it (the snapshot's lines need audition)
+    on_this_render = {k: v for k, v in notes["check"].items() if not k.startswith(zj.WITHOUT_SNAPSHOT)}
+    assert zj.judge(zj.measure(audio, FS, notes["play"], check=on_this_render), on_this_render, defaults=False) == []
     if not free_running:
         assert report.over_full_scale == []            # a full chord in phase stays under full scale
 
@@ -263,13 +267,12 @@ def test_the_coded_twin_of_fm_bell_matches_the_render():
     _, s = fm._sound("fm bell")
     note, hold, seconds = 72, 1.0, 3.0
     x, _, notes = _render("fm bell", [(note, 100, 0.0, hold)], seconds=seconds, free_running=False)
-    built = notes["check"]
     spec, _ = fm.fm_spec("fm bell")
     index_macro = next(m for m in spec["macros"] if m["name"] == "Index")
     knob = notes["cc_snapshot"][index_macro["cc"]] / 127
     index = 10 ** (notes["index_gain_db"] / 20) * knob * (1 - s["velocity_to_index"] + s["velocity_to_index"] * 100 / 127)
     y = _coded_fm(s, index, note, hold, seconds, 10 ** (-12.04 / 20))
-    assert built["voices"] == 4
+    assert notes["voices"] == 4
 
     frame = int(0.02 * FS)
     level = lambda a: np.array([20 * np.log10(np.sqrt(np.mean(a[i:i + frame] ** 2)) + 1e-12)     # noqa: E731

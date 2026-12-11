@@ -314,3 +314,74 @@ def test_a_snapshot_that_changes_nothing_fails_the_proof():
     result = zj.audition(patch, unused, [[48, 100, 0.0, 0.3]])
     assert result["snapshot"]["passes"] is False
     assert any(line.startswith("snapshot proof") for line in zj.judge(result))
+
+
+# ------------------------------------------------------------- the builders' check names
+
+def _decaying(hz, seconds, t60, amp=0.5, partials=((1.0, 1.0),)):
+    t = np.arange(int(round(seconds * FS))) / FS
+    env = np.exp(-math.log(1000.0) * t / t60)
+    return _fade(sum(amp * level * np.sin(2 * np.pi * hz * ratio * t) for ratio, level in partials) * env, 1.0)
+
+
+def test_parse_range_reads_none_with_a_reason_as_nothing():
+    assert zj.parse_range("none: the patch's own peak stays under full scale") == (0.0, 0.0)
+    assert zj.parse_range("none (a pad)") == (0.0, 0.0)
+    assert zj.parse_range("no CCs: the snapshot alone") is None
+
+
+def test_a_check_scoped_to_the_second_note_of_play_reads_that_note():
+    play = [[69, 100, 0.0, 0.3], [69, 100, 0.4, 0.3]]
+    x = _place(_fade(_tone(440, 0.3)), 0.0, 1.0) + _place(_fade(_tone(440 * 2 ** (12 / 1200), 0.3)), 0.4, 1.0)
+    m = zj.measure(x, FS, play)
+    assert zj.judge(m, {"cents_off@#0": "within 2"}) == []
+    line, = zj.judge(m, {"cents_off@#1": "within 2"})
+    assert line.startswith("cents_off@#1 is 12") and "0.4 s" in line
+
+
+def test_a_note_cut_off_by_the_next_is_counted_stolen():
+    play = [[57, 100, 0.0, 1.0], [64, 100, 0.5, 0.4]]
+    x = _place(_fade(_tone(220, 0.5)), 0.0, 1.5) + _place(_fade(_tone(zj.note_hz(64), 0.4)), 0.5, 1.5)
+    m = zj.measure(x, FS, play)
+    assert m["stolen_notes"] == 1 and m["stolen"][0]["note"] == "A3"
+    kept = _place(_fade(_tone(220, 1.0, 0.3)), 0.0, 1.5) + _place(_fade(_tone(zj.note_hz(64), 0.4, 0.3)), 0.5, 1.5)
+    assert zj.measure(kept, FS, play)["stolen_notes"] == 0
+
+
+def test_two_hits_whose_third_partial_moved_3_percent_read_3_percent_and_no_cents():
+    play = [[57, 100, 0.0, 0.5], [57, 100, 0.7, 0.5]]
+    a = _decaying(220, 0.5, 1.0, partials=((1.0, 1.0), (2.76, 0.3)))
+    b = _decaying(220, 0.5, 1.0, partials=((1.0, 1.0), (2.76 * 1.03, 0.3)))
+    m = zj.measure(_place(a, 0.0, 1.4) + _place(b, 0.7, 1.4), FS, play)
+    assert m["partials_moved_percent"] == pytest.approx(3.0, abs=0.3)
+    assert m["cents_between_repeats"] == pytest.approx(0.0, abs=1.0)
+
+
+def test_a_note_3_db_louder_an_octave_up_reads_3_db_an_octave():
+    play = [[57, 100, 0.0, 0.3], [69, 100, 0.4, 0.3], [81, 100, 0.8, 0.3]]
+    x = sum(_place(_fade(_tone(zj.note_hz(n), 0.3, 0.2 * 10 ** (3 * k / 20))), s, 1.2)
+            for k, (n, _, s, _) in enumerate(play))
+    assert zj.measure(x, FS, play)["level_per_octave_db"] == pytest.approx(3.0, abs=0.2)
+
+
+def test_a_mode_and_its_ring_time_are_read_where_the_check_puts_them():
+    play = [[57, 100, 0.0, 1.5]]
+    x = _place(_decaying(220, 1.5, 0.8, partials=((1.0, 1.0), (2.9, 0.5))), 0.0, 2.0)
+    check = {"mode_hz@#0": {"hz": [638.0], "range": [[630, 646]]}, "ring_s@#0": {"hz": [220.0], "range": [[0.6, 1.0]]}}
+    m = zj.measure(x, FS, play, check=check)
+    assert m["mode_hz@#0"][0] == pytest.approx(638.0, abs=1.0)
+    assert m["ring_s@#0"][0] == pytest.approx(0.8, rel=0.1)
+    assert zj.judge(m, check) == []
+    short = {"ring_s@#0": {"hz": [220.0], "range": [[0.2, 0.4]]}}
+    line, = zj.judge(zj.measure(x, FS, play, check=short), short)
+    assert line.startswith("ring_s@#0 is 0.8") and "220" in line
+
+
+def test_a_struck_sounds_brightness_is_read_at_its_strike():
+    """The kalimba's ring is its fundamental, so its centroid hardly moves with
+    Brightness: the sweep reads the strike's overtones, which go one way."""
+    from creaper import zoia_resonator as zr
+    patch, report, notes = zr.design_resonator("kalimba")
+    bright = [m for m in report.macros if m["name"] == "Brightness"]
+    sweep, = zj.audition(patch, notes["cc_snapshot"], notes["play"][:1], bright, sweep_ccs=(0, 64, 127))["macros"]
+    assert sweep["measure"] == "overtones_db" and sweep["one_way"]

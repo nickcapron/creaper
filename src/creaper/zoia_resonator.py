@@ -362,25 +362,35 @@ def resonator_spec(sound: str | dict, name: str | None = None, midi_channel: int
     gap = round(hit + 0.4, 2)
     fifth = note + 7 if note + 7 <= top_note else note - 5
     play = [[note, 100, 0.0, hit], [note, 100, gap, hit], [fifth, 100, 2 * gap, hit]]
-    mode_hz = {str(nt): [[round(_hz(nt) * r * 0.97, 1), round(_hz(nt) * r * 1.03, 1)] for r in ratios]
-               for nt in (note, fifth)}
+    # names are zoia_judge's ('@#0' the first hit of play, '@#2' the fifth): judge(audition(..., check=check), check)
+    # reads every line. At the designed sound Variation moves the moved modes up to vary either way of their design
+    spread = 1.0 + (vary if moved else 0.0)
+
+    def windows(nt: int) -> dict:
+        hz = [_hz(nt) * r for r in ratios]
+        wide = [spread if i in moved else 1.0 for i in range(n)]
+        return {"hz": [round(f, 2) for f in hz],
+                "range": [[round(f / w * 0.97, 1), round(f * w * 1.03, 1)] for f, w in zip(hz, wide)]}
+    still = [i for i in range(n) if i not in moved]
     check = {
-        "peak_dbfs": [-14.0, -6.0],
-        "peak_dbfs_of": "each hit" if tone else "the median of eight hits (one hit can be 5 dB either side)",
+        ("peak_dbfs" if tone else "median_peak_dbfs"): [-14.0, -6.0],
+        "peak_dbfs_of": "each hit" if tone else "the median of the hits in play (one hit can be 5 dB either side)",
         "over_full_scale": "none: no module's output passes full scale",
-        "mode_hz": mode_hz,
-        "mode_hz_note": "each mode within 3 % of its design, with Variation at 0 (CC "
-                        f"{next((m['cc'] for m in macros if m['name'] == 'Variation'), '-')} = 0); at the "
-                        f"designed sound the moved modes ({', '.join(map(str, moved)) or 'none'}) sit within "
-                        f"{vary * 100:.0f} % either way",
-        "ring_s": {str(nt): [[round(ring_seconds(q, _hz(nt) * r) * 0.75, 3),
-                              round(ring_seconds(q, _hz(nt) * r) * 1.25, 3)] for r, q in zip(ratios, qs)]
-                   for nt in (note,)},
-        "moved_modes_percent_between_hits": [0.0, round(2 * vary * 100, 1)],
-        "level_per_octave_db": [0.5, 6.0],
+        "mode_hz@#0": windows(note),
+        f"mode_hz@#{len(play) - 1}": windows(fifth),
+        "mode_hz_note": f"each mode within 3 % of its design; the moved modes ({', '.join(map(str, moved)) or 'none'}) "
+                        f"{vary * 100:.0f} % further either way at the designed Variation",
+        "ring_s@#0": {"hz": [round(_hz(note) * ratios[i], 2) for i in still],
+                      "range": [[round(ring_seconds(qs[i], _hz(note) * ratios[i]) * 0.75, 3),
+                                 round(ring_seconds(qs[i], _hz(note) * ratios[i]) * 1.25, 3)] for i in still]},
+        "ring_s_of": "the modes Variation does not move",
+        "partials_moved_percent": [0.0, round(((1.0 + vary) ** 2 - 1.0) * 100, 1)],
+        "level_per_octave": "on average over many hits it climbs 2 to 4 dB an octave (6 above the note where the "
+                            "strike stops shortening); play's three hits cannot show it, each hit's level varies "
+                            "2-5 dB (zoia_judge's level_per_octave_db reads it over a longer phrase)",
     }
     if tuned:
-        check["fundamental_cents_between_hits"] = [0.0, 5.0]
+        check["cents_between_repeats"] = [0.0, 5.0]
     notes = {
         "kind": "resonator", "sound": key, "voices": 1, "cc_snapshot": snapshot,
         "not_built": list(dict.fromkeys(skipped)), "assumes": assumes, "play": play, "check": check,

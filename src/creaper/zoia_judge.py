@@ -6,13 +6,17 @@ what its builder said it should measure. Everything here works on audio arrays
 (zoia_twin) and a recording of the pedal go through the same code: the twin now, the
 pedal's print after a card session.
 
-- measure(audio, fs, play): per note of the test phrase its peak, cents off, attack,
-  time to -20 dB, tail after note-off and centroid; for the whole take the silence
-  before the first note, hum, DC, clicks at note on and off, and the share of energy off
-  the harmonics at the highest note.
+- measure(audio, fs, play, check): per note of the test phrase its peak, cents off,
+  attack, time to -20 dB, tail after note-off and centroid; for the whole take the
+  silence before the first note, hum, DC, clicks at note on and off, the share of energy
+  off the harmonics at the highest note, notes cut off by a later one (voice stealing),
+  how far repeated notes differ (pitch, partials), the level per octave and the median
+  peak; and the measures a check names with where to read them (brightness at a moment,
+  a mode's frequency, its ring time).
 - audition(patch, cc_snapshot, play, macros): renders on the twin and measures; adds the
   twin's over_full_scale, the snapshot proof (the phrase with and without the snapshot
   must differ) and a sweep of each macro from CC 0 to 127 under a held note.
+  audition_effect does the same for a patch that processes audio.
 - judge(measured, check): one plain line per miss against a builder's notes["check"].
 - compare(a, b, fs): two takes of the same phrase, as differences (level over time,
   centroid over time, partial levels): a coded twin against the ZOIA twin now, the twin
@@ -56,9 +60,22 @@ MIN_HUM_SILENCE_S = 0.25
 OFF_HARMONIC_CENTS = 15.0        # a partial this close to a harmonic counts as on it (unison detune)
 OFF_HARMONIC_PERIODS = 18        # the highest note needs this many periods for its off-harmonic share
 SWEEP_CCS = (0, 32, 64, 96, 127)
-SWEEP_HOLD_S = 1.0
+SWEEP_HOLD_S = 1.0               # a sweep holds the first note of play this long, or as long as play does,
+SWEEP_MAX_HOLD_S = 3.0           # up to this
 SWEEP_TAIL_S = 1.5
+SWEEP_REPEAT_GAP_S = 0.3         # a sweep that reads repeated hits plays the note twice, this far apart
+STRIKE_S = 0.05                  # a struck note's brightness is read over this much of its start
+OVERTONE_FROM = 1.5              # overtones_db: the energy from this multiple of the note up, against the note's
 SNAPSHOT_DIFFERS_DB = -40.0      # with and without the snapshot, the difference must be louder than this
+PROOF_MAX_S = 15.0               # the render without the snapshot stops here: enough to tell them apart
+STEAL_DROP_DB = 20.0             # a note whose own tone falls this much as another starts was cut off by it
+STEAL_GAP_S = 0.02               # the windows either side of the new note keep this far from it
+STEAL_WINDOW_S = 0.12            # and are at least this long (longer when the notes are close in pitch)
+REPEAT_SEARCH = 0.15             # a partial of one hit is looked for this far either way in the next hit
+REPEAT_WINDOW_S = 0.2            # and hits are compared over their first 0.2 s, where a struck sound's partials ring
+PARTIAL_FLOOR_DB = 40.0          # partials within this much of a hit's strongest are compared between hits
+CENTROID_WINDOW_S = 0.05         # centroid_over_f0 at a moment: the 50 ms around it
+RING_FIT_DB = (6.0, 40.0)        # ring_s: a line through a mode's level from this far under its top to this far
 
 # The checks every voice is held to (sound review 4.2, "for any voice"), under a
 # builder's own: a builder's check of the same name wins. Skipped when there is nothing
@@ -95,22 +112,31 @@ ALIASES = {
 SECONDS = {"attack_s": "attack_ms", "decay_s": "decay_to_minus_20_db_ms", "release_s": "tail_ms", "tail_s": "tail_ms"}
 
 NOTE_MEASURES = ("peak_dbfs", "cents_off", "pitch_hz", "attack_ms", "decay_to_minus_20_db_ms", "tail_ms", "centroid_hz")
-TAKE_MEASURES = ("take_peak_dbfs", "first_note_peak_dbfs", "silence_before_dbfs", "hum_dbfs", "dc_dbfs",
-                 "click_count", "off_harmonic_db")
-MEASURE_NAMES = NOTE_MEASURES + TAKE_MEASURES      # what judge() can hold a check against
+TAKE_MEASURES = ("take_peak_dbfs", "first_note_peak_dbfs", "median_peak_dbfs", "silence_before_dbfs", "hum_dbfs",
+                 "dc_dbfs", "click_count", "off_harmonic_db", "stolen_notes", "cents_between_repeats",
+                 "partials_moved_percent", "level_per_octave_db", "over_full_scale")
+# Read only where a check asks, at the places it gives: {"at_s": [...]} or {"hz": [...]}
+# beside {"range": [...]}, one range per place (see judge()).
+PARAM_MEASURES = {"centroid_over_f0": "at_s", "mode_hz": "hz", "ring_s": "hz"}
+MEASURE_NAMES = NOTE_MEASURES + TAKE_MEASURES + tuple(PARAM_MEASURES)     # what judge() can hold a check against
+WITHOUT_SNAPSHOT = "without_snapshot."      # a check name with this in front is read on audition()'s render without it
 
 # Which measure a macro owns, by a word in its name (first match wins), and what it
 # should do as the CC rises. A macro named nothing here is read by the measure it
-# moved most.
+# moved most. On a struck note (one that falls 20 dB while held) whose centroid does
+# not move, the brightness measure is overtones_db over its first STRIKE_S, where the
+# strike's colour is: over the whole note the fundamental's ring hides it.
 MACRO_MEASURES = (
     ("filter decay", "centroid_hz"), ("index decay", "centroid_hz"), ("cutoff", "centroid_hz"),
     ("bright", "centroid_hz"), ("hardness", "centroid_hz"), ("index", "centroid_hz"), ("tone", "centroid_hz"),
     ("resonance", "resonance_db"), ("attack", "attack_ms"), ("release", "tail_ms"),
     ("damping", "decay_to_minus_20_db_ms"), ("decay", "decay_to_minus_20_db_ms"),
     ("mix", "after_off_db"), ("reverb", "after_off_db"), ("delay", "after_off_db"), ("dissolve", "after_off_db"),
+    ("variation", "partials_moved_percent"),
 )
 _HELD_MEASURES = ("peak_dbfs", "centroid_hz", "attack_ms", "decay_to_minus_20_db_ms", "tail_ms", "after_off_db",
-                  "resonance_db")
+                  "resonance_db", "overtones_db")
+_REPEAT_MEASURES = ("partials_moved_percent", "cents_between_repeats")      # a sweep plays two hits for these
 
 NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 
@@ -190,12 +216,13 @@ def _centroid(x: np.ndarray, fs: float) -> float | None:
 
 # ----------------------------------------------------------------------------- measure
 
-def measure(audio: Any, fs: float, notes: Iterable, offset_s: float = 0.0) -> dict:
+def measure(audio: Any, fs: float, notes: Iterable, offset_s: float = 0.0, check: dict | None = None) -> dict:
     """The numbers a listener would notice, per note of the phrase and for the whole take.
 
     notes: the phrase that was played (a builder's notes["play"]).
     offset_s: how late the take is against the phrase (a print's latency): every note is
     read that much later.
+    check: a builder's check; its PARAM_MEASURES are read where it says (below).
 
     Per note (in time order): peak_dbfs; pitch_hz and cents_off (the strongest tone near
     the played note after the attack, taken at the power-weighted centre of what lies
@@ -209,11 +236,29 @@ def measure(audio: Any, fs: float, notes: Iterable, offset_s: float = 0.0) -> di
     is held). A note's window runs to the next note's start, so a chord is read as one
     sound.
 
-    For the take: take_peak_dbfs, first_note_peak_dbfs, silence_before_dbfs (RMS before
-    the first note), hum_dbfs (the strongest of 50/60 Hz and their harmonics in that
-    silence), dc_dbfs, clicks (each note on or off whose edge is CLICK_DB sharper than
-    the sound around it) and off_harmonic_db (at the highest note, the share of energy
-    not on a harmonic: aliasing, noise, inharmonic partials).
+    Each note carries its index in the phrase as written ('@#3' in a check).
+
+    For the take: take_peak_dbfs, first_note_peak_dbfs, median_peak_dbfs (of every
+    note's), silence_before_dbfs (RMS before the first note), hum_dbfs (the strongest of
+    50/60 Hz and their harmonics in that silence), dc_dbfs, clicks (each note on or off
+    whose edge is CLICK_DB sharper than the sound around it), off_harmonic_db (at the
+    highest note, the share of energy not on a harmonic: aliasing, noise, inharmonic
+    partials), stolen_notes (notes whose own tone falls STEAL_DROP_DB as a later note
+    starts while they are held: voice stealing; `stolen` says which),
+    cents_between_repeats (the widest pitch spread among notes played more than once),
+    partials_moved_percent (between hits of one note sounding alone, over their first
+    REPEAT_WINDOW_S, the farthest any partial within PARTIAL_FLOOR_DB of the strongest
+    moved; partials closer together than the move can pair up wrong) and level_per_octave_db (a line through the peaks of notes sounding alone
+    against their pitch, when there are two pitches or more).
+
+    With check, its PARAM_MEASURES at the places it gives, each a list in their order:
+    centroid_over_f0@<note> {"at_s": [...]} (the magnitude spectrum's centroid over the
+    played note's frequency in the 50 ms around each time after the note starts),
+    mode_hz@<note> {"hz": [...], "range": [[lo, hi], ...]} (the strongest peak within each
+    range; None when that is the range's edge: no peak inside it) and
+    ring_s@<note> {"hz": [...]} (the time for the partial at each frequency to fall 60 dB,
+    from a line through its level between RING_FIT_DB under its top, within the note's
+    window).
     """
     frames = _frames(audio)
     mono = frames.mean(axis=1)
@@ -228,12 +273,14 @@ def measure(audio: Any, fs: float, notes: Iterable, offset_s: float = 0.0) -> di
         return int(min(max(round(t * fs), 0), total))
 
     per_note: list[dict] = []
+    windows: list[tuple[int, int, int]] = []
     for r in rows:
         later = [s for s in starts if s > r["start"] + LEAD_S]
         a, b = at(r["start"] - LEAD_S), at(later[0] - LEAD_S) if later else total
         off = at(r["start"] + r["length"])
-        out: dict[str, Any] = {"note": r["note"], "name": note_name(r["note"]), "start_s": round(r["start"], 4),
-                               "length_s": r["length"], "velocity": r["velocity"]}
+        windows.append((a, b, off))
+        out: dict[str, Any] = {"note": r["note"], "name": note_name(r["note"]), "index": r["index"],
+                               "start_s": round(r["start"], 4), "length_s": r["length"], "velocity": r["velocity"]}
         per_note.append(out)
         if b - a < 16:
             out.update({k: None for k in NOTE_MEASURES})
@@ -261,8 +308,10 @@ def measure(audio: Any, fs: float, notes: Iterable, offset_s: float = 0.0) -> di
         out["pitch_hz"], out["cents_off"] = _round(f, 2), _round(cents, 1)
 
     first_a = at(rows[0]["start"] - LEAD_S)
+    peaks = [n["peak_dbfs"] for n in per_note if n.get("peak_dbfs") is not None]
     take: dict[str, Any] = {"take_peak_dbfs": _db(np.abs(frames).max()) if total else None,
-                            "first_note_peak_dbfs": per_note[0].get("peak_dbfs")}
+                            "first_note_peak_dbfs": per_note[0].get("peak_dbfs"),
+                            "median_peak_dbfs": round(float(np.median(peaks)), 2) if peaks else None}
     take.update(_silence(frames, fs, first_a))
     take["dc_dbfs"] = _dc(frames, fs)
     clicks = _clicks(frames, fs, rows, at)
@@ -272,7 +321,16 @@ def measure(audio: Any, fs: float, notes: Iterable, offset_s: float = 0.0) -> di
     top_note = next(n for n, r in zip(per_note, rows) if r is top_row)
     take["off_harmonic_db"] = _off_harmonic(mono, env, fs, top_row, top_note, rows, at)
     take["off_harmonic_note"] = top_note["name"]
-    return {"fs": fs, "notes": per_note, **take}
+    stolen = _stolen(mono, fs, rows, per_note, at)
+    take["stolen_notes"] = len(stolen)
+    take["stolen"] = stolen
+    take.update(_repeats(mono, fs, rows, per_note, windows))
+    take["level_per_octave_db"] = _level_per_octave(rows, per_note)
+    result = {"fs": fs, "notes": per_note, **take}
+    for name, want in (check or {}).items():
+        if _param_check(want) and not name.startswith(WITHOUT_SNAPSHOT):
+            result[name] = _param_values(mono, fs, name, want, rows, per_note, windows)
+    return result
 
 
 def _round(x: float | None, places: int) -> float | None:
@@ -446,6 +504,231 @@ def _off_harmonic(mono: np.ndarray, env: np.ndarray, fs: float, row: dict, note:
     return round(10 * math.log10(max(off / total, 1e-12)), 1)
 
 
+def _spectrum_db(x: np.ndarray, fs: float) -> tuple[np.ndarray, np.ndarray]:
+    """(frequencies, amplitude in dB) of x under a Hann window, zero-padded four times."""
+    size = 1 << int(math.ceil(math.log2(max(len(x), 2) * 4)))
+    w = np.hanning(len(x))
+    amp = 2 * np.abs(np.fft.rfft((x - x.mean()) * w, size)) / max(w.sum(), 1e-12)
+    return np.fft.rfftfreq(size, 1 / fs), 20 * np.log10(amp + 1e-12)
+
+
+def _peak_in(freqs: np.ndarray, db: np.ndarray, lo: float, hi: float) -> tuple[float, float, bool] | None:
+    """The strongest peak between lo and hi: (Hz by a parabola through its top, dB,
+    whether it sat on the edge of the span, i.e. no peak inside it)."""
+    idx = np.flatnonzero((freqs >= lo) & (freqs <= hi))
+    if len(idx) < 3:
+        return None
+    i = int(idx[np.argmax(db[idx])])
+    edge = i in (int(idx[0]), int(idx[-1]))
+    if 0 < i < len(db) - 1:
+        y0, y1, y2 = db[i - 1], db[i], db[i + 1]
+        den = y0 - 2 * y1 + y2
+        shift = 0.5 * (y0 - y2) / den if den else 0.0
+    else:
+        shift = 0.0
+    return float(freqs[i] + shift * (freqs[1] - freqs[0])), float(db[i]), edge
+
+
+def _tone_level(x: np.ndarray, fs: float, f: float) -> float | None:
+    """x's level (dB) at f: its strongest component within a quarter tone."""
+    if len(x) < 256:
+        return None
+    freqs, db = _spectrum_db(x, fs)
+    found = _peak_in(freqs, db, f * 2 ** (-1 / 24), f * 2 ** (1 / 24))
+    return found[1] if found else None
+
+
+def _stolen(mono: np.ndarray, fs: float, rows: list[dict], per_note: list[dict], at) -> list[dict]:
+    """Notes whose own tone falls STEAL_DROP_DB or more as a later note (of another
+    pitch) starts while they are held: the windows either side of the new note are long
+    enough to tell the two pitches apart."""
+    found = []
+    for r, n in zip(rows, per_note):
+        f = n.get("pitch_hz") or note_hz(r["note"])
+        end = r["start"] + r["length"]
+        for o in rows:
+            if o is r or o["note"] == r["note"] or not r["start"] + LEAD_S < o["start"] < end - STEAL_GAP_S:
+                continue
+            t = o["start"]
+            apart = abs(note_hz(o["note"]) - f)
+            want = max(STEAL_WINDOW_S, 4.0 / max(apart, 1e-6))
+            span = min(want, t - STEAL_GAP_S - r["start"], end - t - STEAL_GAP_S)
+            if span < 0.03:
+                continue
+            before = mono[at(t - STEAL_GAP_S - span):at(t - STEAL_GAP_S)]
+            after = mono[at(t + STEAL_GAP_S):at(t + STEAL_GAP_S + span)]
+            lb, la = _tone_level(before, fs, f), _tone_level(after, fs, f)
+            if lb is None or la is None or lb < -90:
+                continue
+            if lb - la >= STEAL_DROP_DB:
+                found.append({"note": n["name"], "at_s": round(t, 3), "by": note_name(o["note"]),
+                              "drop_db": round(lb - la, 1)})
+                break
+    return found
+
+
+def _alone(r: dict, rows: list[dict]) -> bool:
+    return not any(o is not r and o["start"] < r["start"] + r["length"] and o["start"] + o["length"] > r["start"]
+                   for o in rows)
+
+
+def _strong_partials(x: np.ndarray, fs: float, count: int = 16) -> list[float]:
+    """The strongest spectral peaks of x (Hz), within PARTIAL_FLOOR_DB of the strongest
+    and standing 10 dB over their surroundings."""
+    if len(x) < 1024:
+        return []
+    freqs, db = _spectrum_db(x, fs)
+    keep = (freqs >= 20) & (freqs <= min(20000.0, fs * 0.49))
+    found, props = signal.find_peaks(np.where(keep, db, -240.0), prominence=10.0,
+                                     height=float(db[keep].max()) - PARTIAL_FLOOR_DB)
+    best = found[np.argsort(props["peak_heights"])[::-1][:count]]
+    out = []
+    for i in best:
+        hit = _peak_in(freqs, db, freqs[max(i - 2, 0)], freqs[min(i + 2, len(freqs) - 1)])
+        if hit:
+            out.append(hit[0])
+    return sorted(out)
+
+
+def _repeats(mono: np.ndarray, fs: float, rows: list[dict], per_note: list[dict],
+             windows: list[tuple[int, int, int]]) -> dict:
+    """cents_between_repeats and partials_moved_percent (see measure())."""
+    by_note: dict[int, list[int]] = {}
+    for i, r in enumerate(rows):
+        by_note.setdefault(r["note"], []).append(i)
+    spread, moved = None, None
+    for idx in by_note.values():
+        if len(idx) < 2:
+            continue
+        cents = [per_note[i]["cents_off"] for i in idx if per_note[i].get("cents_off") is not None]
+        if len(cents) >= 2:
+            spread = max(spread or 0.0, max(cents) - min(cents))
+        alone = [i for i in idx if _alone(rows[i], rows)]
+        if len(alone) < 2:
+            continue
+        hits = []
+        for i in alone:
+            a, b, off = windows[i]
+            s = a + int(MIN_BODY_S * fs)
+            hits.append(_strong_partials(mono[s:min(off, b, s + int(REPEAT_WINDOW_S * fs))], fs))
+        first = hits[0]
+        for other in hits[1:]:
+            for p in first:
+                near = [q for q in other if abs(q / p - 1) <= REPEAT_SEARCH]
+                if near:
+                    q = min(near, key=lambda v: abs(v / p - 1))
+                    moved = max(moved or 0.0, abs(q / p - 1) * 100)
+    return {"cents_between_repeats": _round(spread, 1), "partials_moved_percent": _round(moved, 2)}
+
+
+def _level_per_octave(rows: list[dict], per_note: list[dict]) -> float | None:
+    points = [(math.log2(note_hz(r["note"])), n["peak_dbfs"]) for r, n in zip(rows, per_note)
+              if n.get("peak_dbfs") is not None and _alone(r, rows)]
+    if len({round(p[0], 6) for p in points}) < 2:
+        return None
+    x, y = np.array([p[0] for p in points]), np.array([p[1] for p in points])
+    return round(float(np.polyfit(x, y, 1)[0]), 2)
+
+
+def _param_check(want: Any) -> bool:
+    """A check that gives where to read its measure: {"at_s" or "hz": [...], "range": [...]}."""
+    return (isinstance(want, dict) and isinstance(want.get("range"), list)
+            and any(isinstance(want.get(p), list) for p in set(PARAM_MEASURES.values())))
+
+
+def _scoped(notes: list[dict], scope: str | None) -> list[dict] | None:
+    """The notes a check's scope picks: every note, 'first', '#3' (the fourth of the
+    phrase as written), or a note ('C4', '60'). None when the scope does not read."""
+    if not scope:
+        return notes
+    s = scope.strip()
+    if s.lower() == "first":
+        return notes[:1]
+    if s.startswith("#"):
+        try:
+            i = int(s[1:])
+        except ValueError:
+            return None
+        return [n for n in notes if n.get("index") == i]
+    try:
+        number = int(s) if s.lstrip("-").isdigit() else _note_number(s)
+    except Exception:
+        return None
+    return [n for n in notes if n["note"] == number]
+
+
+def _param_values(mono: np.ndarray, fs: float, name: str, want: dict, rows: list[dict], per_note: list[dict],
+                  windows: list[tuple[int, int, int]]) -> list[float | None] | None:
+    """A PARAM_MEASURES check's values, one per place it gives; None when the judge has no
+    such measure or the scope picks no single note."""
+    base, _, scope = name.partition("@")
+    param = PARAM_MEASURES.get(base.strip())
+    places = want.get(param) if param else None
+    if not isinstance(places, list):
+        return None
+    chosen = _scoped(per_note, scope or "first")
+    if not chosen:
+        return None
+    i = per_note.index(chosen[0])
+    r, (a, b, off) = rows[i], windows[i]
+    total = len(mono)
+    if base == "centroid_over_f0":
+        from .zoia_fm import centroid_over_f0
+        f0 = note_hz(r["note"])
+        out = []
+        for t in places:
+            c = r["start"] + float(t)
+            lo, hi = int(round((c - CENTROID_WINDOW_S / 2) * fs)), int(round((c + CENTROID_WINDOW_S / 2) * fs))
+            value = centroid_over_f0(mono[max(lo, 0):min(hi, total)], fs, f0) if 0 <= lo < hi <= total else None
+            out.append(_round(value, 3))
+        return out
+    body = mono[a + int(MIN_BODY_S * fs):min(off, b)]
+    if base == "mode_hz":
+        ranges = want["range"]
+        freqs, db = _spectrum_db(body, fs) if len(body) >= 256 else (None, None)
+        out = []
+        for k, hz in enumerate(places):
+            rng = ranges[k] if k < len(ranges) else None
+            if freqs is None or not isinstance(rng, (list, tuple)) or len(rng) != 2:
+                out.append(None)
+                continue
+            found = _peak_in(freqs, db, float(rng[0]), float(rng[1]))
+            out.append(None if found is None or found[2] else round(found[0], 2))
+        return out
+    ranges = [parse_range(r) or (None, None) for r in (want.get("range") or [])]
+    expect = [math.sqrt(r[0] * r[1]) if r[0] and r[1] else None for r in ranges] + [None] * len(places)
+    return [_round(_ring_time(mono[a:b], fs, float(hz), e), 3) for hz, e in zip(places, expect)]
+
+
+def _ring_time(x: np.ndarray, fs: float, hz: float, expect: float | None = None) -> float | None:
+    """Seconds for the partial at hz to fall 60 dB: x through a narrow band around hz (a
+    Gaussian in frequency, 1 % of hz wide or 3 Hz, and never narrower than twice the width
+    of a partial that rings `expect` seconds, the middle of the check's range: so the band
+    does not slow its decay, nor take in much of its neighbours), its envelope, and
+    a line through its level from RING_FIT_DB[0] to RING_FIT_DB[1] under the top (or to
+    the window's end)."""
+    if len(x) < 1024 or hz <= 0 or hz >= fs / 2:
+        return None
+    spec = np.fft.rfft(x)
+    f = np.fft.rfftfreq(len(x), 1 / fs)
+    own = 2 * math.log(1000.0) / (math.pi * expect) if expect and expect > 0 else 0.0     # 2 f / Q
+    band = np.exp(-0.5 * ((f - hz) / max(0.01 * hz, 3.0, own)) ** 2)
+    env = np.abs(signal.hilbert(np.fft.irfft(spec * band, len(x))))
+    db = 20 * np.log10(env + 1e-20)
+    top = int(db.argmax())
+    after = np.arange(len(db)) > top
+    start = np.flatnonzero((db < db[top] - RING_FIT_DB[0]) & after)
+    if not len(start):
+        return None
+    a = int(start[0])
+    tail = np.flatnonzero((db < db[top] - RING_FIT_DB[1]) & (np.arange(len(db)) > a))
+    b = int(tail[0]) if len(tail) else len(db)
+    if b - a < int(0.01 * fs):
+        return None
+    slope = float(np.polyfit(np.arange(a, b) / fs, db[a:b], 1)[0])
+    return -60.0 / slope if slope < 0 else None
+
+
 def level_db(audio: Any, fs: float, play: Iterable | None = None) -> float | None:
     """The one number every patch type is levelled by: the peak (dBFS, either channel)
     of the first note of play, up to the next note's start. Without play, the take's
@@ -465,47 +748,61 @@ def level_db(audio: Any, fs: float, play: Iterable | None = None) -> float | Non
 # ---------------------------------------------------------------------------- audition
 
 def audition(patch: Any, cc_snapshot: dict | None, play: Iterable, macros: Iterable[dict] | None = None,
-             sweep_ccs: Iterable[int] = SWEEP_CCS, return_audio: bool = False, **render_options: Any):
+             sweep_ccs: Iterable[int] = SWEEP_CCS, return_audio: bool = False, check: dict | None = None,
+             macro_measures: dict | None = None, **render_options: Any):
     """Play the phrase on the twin and measure it.
 
     Returns measure()'s numbers, plus twin (the twin's report), over_full_scale
     (modules inside the patch whose output passed full scale), snapshot (the phrase
     rendered without the CC snapshot must differ: if it does not, the CCs would not reach
-    the patch) and, per macro, a sweep: the first note of play held SWEEP_HOLD_S under
-    each CC value in sweep_ccs, the measure the macro owns (MACRO_MEASURES, or the one
-    that moved most), its values, whether it moved, whether it moved one way, and
-    whether there is sound at both ends. macros: the spec's or the compiler report's
-    macro list (each with name and cc). render_options go to zoia_twin.render (seed,
-    free_running, and the like). return_audio: (result, audio) instead of result.
+    the patch) and, per macro, a sweep: the first note of play, held as long as play
+    holds it (SWEEP_HOLD_S to SWEEP_MAX_HOLD_S), under each CC value in sweep_ccs (its
+    centroid from half the note up), the measure the macro owns (macro_measures, then
+    MACRO_MEASURES, or the one that moved most), its values, whether it moved, whether
+    it moved one way (held only for a measure the macro is named for: the one that moved
+    most need not be the macro's own), and whether there is sound at both ends. A
+    repeat measure (Variation) plays the note twice. macros: the spec's or the compiler
+    report's macro list (each with name and cc). check: a builder's check, for the
+    measures it gives places for (measure()), on this render and, for names that start
+    'without_snapshot.', on the render without the snapshot. macro_measures: a builder's
+    {macro name: {"measure": name, "as_cc_rises": "up" or "down"}}. render_options go to
+    zoia_twin.render (seed, free_running, and the like). return_audio: (result, audio)
+    instead of result.
     """
     from . import zoia_twin
     fs = zoia_twin.FS
     play = [list(p) if not isinstance(p, dict) else p for p in play]
     snapshot = {int(cc): int(v) for cc, v in (cc_snapshot or {}).items()}     # a record read back from JSON has "20"
     audio, report = zoia_twin.render(patch, notes=play, cc_snapshot=snapshot or None, **render_options)
-    result = measure(audio, fs, play)
+    result = measure(audio, fs, play, check=check)
     result["twin"] = report.as_dict()
     result["over_full_scale"] = list(report.over_full_scale)
     if snapshot:
-        bare, _ = zoia_twin.render(patch, notes=play, cc_snapshot=None, **render_options)
-        result["snapshot"] = _snapshot_proof(audio, bare, fs, play, result)
+        options = {k: v for k, v in render_options.items() if k not in ("seconds", "tail")}
+        seconds = min(len(audio) / fs, PROOF_MAX_S)
+        bare, _ = zoia_twin.render(patch, notes=play, cc_snapshot=None, seconds=seconds, **options)
+        result["snapshot"], result["without_snapshot"] = _snapshot_proof(audio, bare, fs, play, result, check)
     else:
         result["snapshot"] = {"passes": None, "why": "no CC snapshot: nothing to prove"}
     sweeps = []
     first = _rows(play)[0]
     for mac in macros or ():
-        sweeps.append(_sweep(zoia_twin, patch, snapshot, mac, first, tuple(sweep_ccs), render_options))
+        sweeps.append(_sweep(zoia_twin, patch, snapshot, mac, first, tuple(sweep_ccs), render_options,
+                             (macro_measures or {}).get(str(mac.get("name", "")))))
     result["macros"] = sweeps
     return (result, audio) if return_audio else result
 
 
-def _snapshot_proof(with_snapshot: np.ndarray, without: np.ndarray, fs: float, play: list, measured: dict) -> dict:
+def _snapshot_proof(with_snapshot: np.ndarray, without: np.ndarray, fs: float, play: list, measured: dict,
+                    check: dict | None = None) -> tuple[dict, dict]:
+    """(the proof, measure()'s numbers for the render without the snapshot)."""
     n = min(len(with_snapshot), len(without))
     a, b = with_snapshot[:n], without[:n]
     energy = float(np.sum(np.square(a)))
     diff = float(np.sum(np.square(a - b)))
     differs_db = round(10 * math.log10(diff / energy), 1) if energy > 0 and diff > 0 else -math.inf
-    bare = measure(without, fs, play)
+    bare_check = {k[len(WITHOUT_SNAPSHOT):]: v for k, v in (check or {}).items() if k.startswith(WITHOUT_SNAPSHOT)}
+    bare = measure(without, fs, play, check=bare_check)
     first_with, first_without = measured["notes"][0], bare["notes"][0]
     out: dict[str, Any] = {"passes": bool(differs_db > SNAPSHOT_DIFFERS_DB), "difference_db": differs_db}
     cw, cb = first_with.get("centroid_hz"), first_without.get("centroid_hz")
@@ -515,30 +812,72 @@ def _snapshot_proof(with_snapshot: np.ndarray, without: np.ndarray, fs: float, p
     if pw is not None and pb is not None:
         out["peak_db"] = round(pw - pb, 1)
     out["without"] = {k: first_without.get(k) for k in ("peak_dbfs", "centroid_hz", "attack_ms", "tail_ms")}
-    return out
+    return out, bare
 
 
-def _held(audio: np.ndarray, fs: float, row: dict) -> dict:
-    """The measures of one held note, for a macro sweep."""
-    m = measure(audio, fs, [[row["note"], row["velocity"], row["start"], row["length"]]])
+def _centroid_above(x: np.ndarray, fs: float, lo: float) -> float | None:
+    """The power-weighted centroid from lo (half the note) to 20 kHz: what drifts under
+    the note (through-zero FM at 1:1 leaves a slow offset) is left out."""
+    if len(x) < 256 or not np.any(x):
+        return None
+    size = 1 << int(math.ceil(math.log2(len(x))))
+    power = np.abs(np.fft.rfft((x - x.mean()) * np.hanning(len(x)), size)) ** 2
+    freqs = np.fft.rfftfreq(size, 1 / fs)
+    keep = (freqs >= max(lo, 20.0)) & (freqs <= min(20000.0, fs * 0.49))
+    total = float(power[keep].sum())
+    return float((freqs[keep] * power[keep]).sum() / total) if total > 0 else None
+
+
+def _overtones_db(x: np.ndarray, fs: float, f0: float) -> float | None:
+    """The energy from OVERTONE_FROM x f0 to 20 kHz against the energy within a
+    semitone of f0 (dB): how much of a sound is above its note."""
+    if len(x) < 256 or not np.any(x):
+        return None
+    size = 1 << int(math.ceil(math.log2(len(x) * 4)))
+    power = np.abs(np.fft.rfft((x - x.mean()) * np.hanning(len(x)), size)) ** 2
+    freqs = np.fft.rfftfreq(size, 1 / fs)
+    fundamental = float(power[(freqs > f0 * 2 ** (-1 / 12)) & (freqs < f0 * 2 ** (1 / 12))].sum())
+    above = float(power[(freqs >= f0 * OVERTONE_FROM) & (freqs <= min(20000.0, fs * 0.49))].sum())
+    if fundamental <= 0 or above <= 0:
+        return None
+    return round(10 * math.log10(above / fundamental), 1)
+
+
+def _held(audio: np.ndarray, fs: float, row: dict, repeat: bool = False) -> dict:
+    """The measures of one held note (twice, with repeat), for a macro sweep. A note that
+    falls 20 dB while held is struck: its overtones_db is read over its first STRIKE_S
+    (the sweep reads it when the whole note's centroid does not move)."""
+    hits = [[row["note"], row["velocity"], row["start"], row["length"]]]
+    if repeat:
+        hits.append([row["note"], row["velocity"], row["start"] + row["length"] + SWEEP_REPEAT_GAP_S, row["length"]])
+    m = measure(audio, fs, hits)
     note = m["notes"][0]
-    out = {k: note.get(k) for k in ("peak_dbfs", "centroid_hz", "attack_ms", "decay_to_minus_20_db_ms", "tail_ms")}
+    out = {k: note.get(k) for k in ("peak_dbfs", "attack_ms", "decay_to_minus_20_db_ms", "tail_ms")}
+    out.update({k: m.get(k) for k in _REPEAT_MEASURES})
     mono = _mono(audio)
     a, off = int(row["start"] * fs), int((row["start"] + row["length"]) * fs)
     held, after = mono[a:off], mono[off:off + int(0.5 * fs)]
     rms_held = math.sqrt(float(np.mean(np.square(held)))) if len(held) else 0.0
     rms_after = math.sqrt(float(np.mean(np.square(after)))) if len(after) else 0.0
     out["after_off_db"] = round(20 * math.log10(max(rms_after, 1e-9) / rms_held), 1) if rms_held > 0 else None
-    out["resonance_db"] = _resonance(held[len(held) // 4:], fs, note.get("pitch_hz") or note_hz(row["note"]))
+    f0 = note.get("pitch_hz") or note_hz(row["note"])
+    out["centroid_hz"] = _round(_centroid_above(held, fs, f0 / 2), 0)
+    out["resonance_db"] = _resonance(held[len(held) // 4:], fs, f0)
+    decay = note.get("decay_to_minus_20_db_ms")
+    out["struck"] = decay is not None and decay < row["length"] * 1000
+    out["overtones_db"] = _overtones_db(held[:int(STRIKE_S * fs)] if out["struck"] else held, fs, f0)
     return out
 
 
 def _resonance(x: np.ndarray, fs: float, f0: float) -> float | None:
     """How far the loudest harmonic stands over a straight line (dB against log
     harmonic number) through harmonics 1-16: a resonant filter's peak on a held note."""
-    if len(x) < 2048:
+    if len(x) < 2048 or not np.any(x):
         return None
-    levels = [0.0] + zp.harmonics(x, fs, f0, 16)
+    try:
+        levels = [0.0] + zp.harmonics(x, fs, f0, 16)
+    except ZeroDivisionError:            # nothing at the fundamental: a note that has died away
+        return None
     if len(levels) < 4:
         return None
     n = np.log2(np.arange(1, len(levels) + 1))
@@ -568,33 +907,114 @@ def _one_way(values: list[float]) -> bool:
     return all(s >= -tol for s in steps) or all(s <= tol for s in steps)
 
 
-def _sweep(zoia_twin: Any, patch: Any, snapshot: dict, mac: dict, first: dict, ccs: tuple[int, ...],
-           render_options: dict) -> dict:
-    name, cc = str(mac.get("name", "")), int(mac["cc"])
-    row = {"note": first["note"], "velocity": first["velocity"], "start": 0.05, "length": SWEEP_HOLD_S}
-    options = {k: v for k, v in render_options.items() if k not in ("seconds", "tail")}
-    rows = []
-    for value in ccs:
-        audio, _ = zoia_twin.render(patch, notes=[[row["note"], row["velocity"], row["start"], row["length"]]],
-                                    cc_snapshot={**snapshot, cc: int(value)},
-                                    seconds=row["start"] + SWEEP_HOLD_S + SWEEP_TAIL_S, **options)
-        rows.append(_held(audio, zoia_twin.FS, row))
-    owned = next((m for word, m in MACRO_MEASURES if word in name.lower()), None)
+def _which_way(values: list[float]) -> str | None:
+    """'up' or 'down': where the last value lies against the first."""
+    first = next((v for v in values if not math.isnan(v)), None)
+    last = next((v for v in reversed(values) if not math.isnan(v)), None)
+    if first is None or last is None or first == last:
+        return None
+    return "up" if last > first else "down"
 
+
+def _sweep_result(name: str, cc: int, rows: list[dict], ccs: tuple[int, ...], owned: str | None, named: bool,
+                  candidates: Iterable[str], want_way: str | None = None) -> dict:
+    """A sweep's verdict from the measures read at each CC value: the owned measure (or
+    the candidate that moved most), whether it moved, one way (only held for a named
+    measure), the way the builder said (want_way) and sound at both ends."""
     def series(m: str) -> list[float]:
         # a time that ran past the render is longer than any it read: infinite, for the order
         return [(math.inf if m.endswith("_ms") else math.nan) if r.get(m) is None else float(r[m]) for r in rows]
     if owned is None:
-        owned = max(_HELD_MEASURES, key=lambda m: _scale(m, [v for v in series(m) if not math.isnan(v)]))
+        owned = max(candidates, key=lambda m: _scale(m, [v for v in series(m) if not math.isnan(v)]))
     values = series(owned)
     moved_by = _scale(owned, values)
     moved = moved_by >= (0.5 / 6 if owned.endswith("_db") or owned.endswith("_dbfs") else 0.07) or (
         any(math.isinf(v) for v in values) and not all(math.isinf(v) for v in values))
-    ends = [rows[0].get("peak_dbfs"), rows[-1].get("peak_dbfs")]
-    return {"name": name, "cc": cc, "measure": owned, "by_name": any(word in name.lower() for word, _ in MACRO_MEASURES),
-            "values": [{"cc": c, owned: rows[i].get(owned)} for i, c in enumerate(ccs)],
-            "moved": bool(moved), "one_way": bool(moved and not any(math.isnan(v) for v in values) and _one_way(values)),
-            "sound_at_both_ends": all(p is not None and p > -60 for p in ends)}
+    one_way = bool(moved and not any(math.isnan(v) for v in values) and _one_way(values))
+    peaks = [r.get("peak_dbfs") for r in rows]
+    out = {"name": name, "cc": cc, "measure": owned, "by_name": named,
+           "values": [{"cc": c, owned: rows[i].get(owned)} for i, c in enumerate(ccs)],
+           "moved": bool(moved), "one_way": one_way if named else None,
+           "sound_at_both_ends": all(p is not None and p > -60 for p in (peaks[0], peaks[-1]))}
+    if want_way:
+        went = _which_way(values)
+        out["as_cc_rises"] = want_way
+        out["went"] = went
+    return out
+
+
+def _sweep(zoia_twin: Any, patch: Any, snapshot: dict, mac: dict, first: dict, ccs: tuple[int, ...],
+           render_options: dict, builder: dict | None = None) -> dict:
+    name, cc = str(mac.get("name", "")), int(mac["cc"])
+    owned = (builder or {}).get("measure") or next((m for word, m in MACRO_MEASURES if word in name.lower()), None)
+    named = owned is not None
+    repeat = owned in _REPEAT_MEASURES
+    hold = min(max(SWEEP_HOLD_S, first["length"]), SWEEP_MAX_HOLD_S)
+    row = {"note": first["note"], "velocity": first["velocity"], "start": 0.05, "length": hold}
+    hits = [[row["note"], row["velocity"], row["start"], hold]]
+    seconds = row["start"] + hold + SWEEP_TAIL_S
+    if repeat:
+        hits.append([row["note"], row["velocity"], row["start"] + hold + SWEEP_REPEAT_GAP_S, hold])
+        seconds += hold + SWEEP_REPEAT_GAP_S
+    options = {k: v for k, v in render_options.items() if k not in ("seconds", "tail")}
+    rows = []
+    for value in ccs:
+        audio, _ = zoia_twin.render(patch, notes=hits, cc_snapshot={**snapshot, cc: int(value)}, seconds=seconds,
+                                    **options)
+        rows.append(_held(audio, zoia_twin.FS, row, repeat))
+    want = (builder or {}).get("as_cc_rises")
+    found = _sweep_result(name, cc, rows, ccs, owned, named, _HELD_MEASURES, want)
+    if owned == "centroid_hz" and not found["moved"] and any(r["struck"] for r in rows):
+        # a struck sound's ring (its fundamental, long after the strike) hides a brightness that is all in the
+        # strike: read it there. Only then: a filter envelope's pluck shows in the whole note's centroid
+        found = _sweep_result(name, cc, rows, ccs, "overtones_db", named, _HELD_MEASURES, want)
+    return found
+
+
+def audition_effect(patch: Any, cc_snapshot: dict | None, audio_in: Any, measure_with, macros: Iterable[dict] | None = None,
+                    macro_measures: dict | None = None, inputs: dict | None = None,
+                    sweep_ccs: Iterable[int] = SWEEP_CCS, return_audio: bool = False, **render_options: Any):
+    """audition() for a patch that processes audio: audio_in (mono or (samples, 2) at
+    48 kHz) plays into its inputs, and measure_with(dry, wet) gives the numbers (a
+    builder's own measure, in its check's names). Returns those numbers, twin,
+    over_full_scale, the snapshot proof (the take without the snapshot must differ) and
+    a sweep per macro of the measure macro_measures gives it ({name: {"measure": ...,
+    "as_cc_rises": "up" or "down"}}), or the one that moved most. inputs: {macro name:
+    another input for that macro's sweep}. render_options go to zoia_twin.render; with
+    no seconds, it renders the input and `tail`."""
+    from . import zoia_twin
+    fs = zoia_twin.FS
+    snapshot = {int(cc): int(v) for cc, v in (cc_snapshot or {}).items()}
+    wet, report = zoia_twin.render(patch, cc_snapshot=snapshot or None, audio_in=audio_in, **render_options)
+    result = dict(measure_with(audio_in, wet))
+    result["twin"] = report.as_dict()
+    result["over_full_scale"] = list(report.over_full_scale)
+    if snapshot:
+        bare, _ = zoia_twin.render(patch, cc_snapshot=None, audio_in=audio_in, **render_options)
+        n = min(len(wet), len(bare))
+        energy, diff = float(np.sum(np.square(wet[:n]))), float(np.sum(np.square(wet[:n] - bare[:n])))
+        differs_db = round(10 * math.log10(diff / energy), 1) if energy > 0 and diff > 0 else -math.inf
+        without = measure_with(audio_in, bare)
+        result["snapshot"] = {"passes": bool(differs_db > SNAPSHOT_DIFFERS_DB), "difference_db": differs_db,
+                              "without": {k: without.get(k) for k in ("take_peak_dbfs", "level_change_db", "centroid_hz")}}
+    else:
+        result["snapshot"] = {"passes": None, "why": "no CC snapshot: nothing to prove"}
+    sweeps = []
+    for mac in macros or ():
+        name, cc = str(mac.get("name", "")), int(mac["cc"])
+        given = (macro_measures or {}).get(name) or {}
+        owned = given.get("measure") or next((m for word, m in MACRO_MEASURES if word in name.lower()), None)
+        dry = (inputs or {}).get(name, audio_in)
+        rows = []
+        for value in sweep_ccs:
+            out, _ = zoia_twin.render(patch, cc_snapshot={**snapshot, cc: int(value)}, audio_in=dry, **render_options)
+            m = measure_with(dry, out)
+            rows.append({**m, "peak_dbfs": m.get("take_peak_dbfs")})
+        numeric = [k for k, v in rows[0].items() if isinstance(v, (int, float)) and not isinstance(v, bool) and k != "fs"]
+        sweeps.append(_sweep_result(name, cc, rows, tuple(sweep_ccs), owned, owned is not None, numeric,
+                                    given.get("as_cc_rises")))
+    result["macros"] = sweeps
+    return (result, wet) if return_audio else result
 
 
 # -------------------------------------------------------------------------------- judge
@@ -608,8 +1028,8 @@ def parse_range(want: Any) -> tuple[float | None, float | None] | None:
 
     Takes [low, high], {"min": .., "max": ..}, a number (that value), True/False, and
     text: 'under 15', 'below -70', 'over 3', 'above -12', 'at least 2', 'at most 5',
-    'within 5' (-5 to 5), '250-900', '-14 to -6', 'none' (0). Words after the range
-    ('(darker for dub)', 'ms') are ignored."""
+    'within 5' (-5 to 5), '250-900', '-14 to -6', 'none' (0, also 'none: why' or
+    'none (why)'). Words after the range ('(darker for dub)', 'ms') are ignored."""
     if isinstance(want, bool):
         return (1.0, 1.0) if want else (0.0, 0.0)
     if isinstance(want, (int, float)):
@@ -626,7 +1046,7 @@ def parse_range(want: Any) -> tuple[float | None, float | None] | None:
     if not isinstance(want, str):
         return None
     s = want.strip().lower().replace("–", "-").replace("−", "-")
-    if s in ("none", "no", "zero", "0"):
+    if s in ("none", "no", "zero", "0") or re.match(r"none\s*[:(]", s):
         return 0.0, 0.0
     m = re.match(rf"(?:under|below|less than|at most|max|<=?)\s*({_NUM})", s)
     if m:
@@ -669,7 +1089,8 @@ def _inside(v: float, lo: float | None, hi: float | None) -> bool:
 
 def _resolve(name: str) -> tuple[str, float, str | None]:
     """(measure, scale, note scope) for a check's name: 'decay_s' is the ms measure /
-    1000; 'cents_off@C4' is cents_off at C4 only ('@first' is the first note)."""
+    1000; 'cents_off@C4' is cents_off at C4 only ('@first' is the first note, '@#3' the
+    fourth of the phrase as written)."""
     base, _, scope = name.partition("@")
     base = base.strip()
     key = base.lower()
@@ -680,28 +1101,60 @@ def _resolve(name: str) -> tuple[str, float, str | None]:
 
 def _values(measured: dict, name: str) -> list[tuple[str, float | None]] | None:
     """The values a check's name points at, with where each was read; None when the
-    judge has no such measure."""
+    judge has no such measure. A list measure (over_full_scale) is judged by its length;
+    a name that starts 'without_snapshot.' is read on audition()'s render without it."""
+    if name.startswith(WITHOUT_SNAPSHOT):
+        bare = measured.get("without_snapshot")
+        found = _values(bare, name[len(WITHOUT_SNAPSHOT):]) if isinstance(bare, dict) else None
+        return None if found is None else [(f"{where}, without the snapshot", v) for where, v in found]
     measure_name, scale, scope = _resolve(name)
     notes = measured.get("notes") or []
     if measure_name in NOTE_MEASURES and notes:
-        chosen = notes
-        if scope:
-            if scope.lower() == "first":
-                chosen = notes[:1]
-            else:
-                try:
-                    number = _note_number(scope) if not scope.lstrip("-").isdigit() else int(scope)
-                except Exception:
-                    return None
-                chosen = [n for n in notes if n["note"] == number]
-                if not chosen:
-                    return [(f"{scope} (not in play)", None)]
+        chosen = _scoped(notes, scope)
+        if chosen is None:
+            return None
+        if not chosen:
+            return [(f"{scope} (not in play)", None)]
         return [(f"{n['name']} at {n['start_s']:g} s", None if n.get(measure_name) is None
                  else n[measure_name] * scale) for n in chosen]
+    if measure_name in measured and isinstance(measured[measure_name], list) and measure_name in TAKE_MEASURES:
+        return [("the patch", float(len(measured[measure_name])))]
     if measure_name in measured and not isinstance(measured[measure_name], (list, dict)):
         v = measured[measure_name]
         return [("the take", None if v is None else float(v) * scale)]
     return None
+
+
+def _judge_places(measured: dict, name: str, want: dict) -> list[str]:
+    """The lines for a check that gives places ({"at_s" or "hz": [...], "range": [...]}),
+    against the list measure() read for it."""
+    target, label = measured, name
+    if name.startswith(WITHOUT_SNAPSHOT):
+        target, label = measured.get("without_snapshot") or {}, name
+        name = name[len(WITHOUT_SNAPSHOT):]
+    base = name.partition("@")[0].strip()
+    param = PARAM_MEASURES.get(base)
+    got = target.get(name) if isinstance(target, dict) else None
+    if param is None or not isinstance(got, list):
+        return [f"{label}: not judged, the judge has no measure by that name at the places given "
+                f"(it reads {', '.join(f'{k} at {v}' for k, v in PARAM_MEASURES.items())})"]
+    unit = "s" if param == "at_s" else "Hz"
+    misses, unread = [], []
+    for place, rng, v in zip(want[param], want["range"], got):
+        r = parse_range(rng)
+        if r is None:
+            continue
+        where = f"{place:g} {unit}"
+        if v is None:
+            unread.append(f"{where} (the check is {_range_text(*r)})")
+        elif not _inside(v, *r):
+            misses.append(f"{v:g} at {where} (the check is {_range_text(*r)})")
+    lines = []
+    if misses:
+        lines.append(f"{label} is {', '.join(misses)}")
+    if unread:
+        lines.append(f"{label}: could not be measured at {', '.join(unread)}")
+    return lines
 
 
 def judge(measured: dict, check: dict | None = None, defaults: bool = True) -> list[str]:
@@ -710,24 +1163,37 @@ def judge(measured: dict, check: dict | None = None, defaults: bool = True) -> l
     ANY_VOICE_CHECK under it unless defaults=False. An empty list is a pass.
 
     A per-note measure is held at every note ('cents_off@C4' at one, '@first' at the
-    first). A check that is a description for a person, not a range, is skipped. A
-    range on a name the judge does not measure, or a value it could not read, is a line
-    too, so a misspelt check never passes quietly. From audition() it also reports a
-    snapshot that changed nothing, a macro that did not move its measure one way or
-    went silent at one end, and modules over full scale inside the patch."""
+    first, '@#3' at the fourth of the phrase as written). A PARAM_MEASURES check gives
+    its places and a range for each ({"at_s": [0.04, 0.9], "range": [[2, 3], [1, 1.5]]}),
+    read by measure(check=). A name that starts 'without_snapshot.' is read on
+    audition()'s render without the CC snapshot. A check that is a description for a
+    person, not a range, is skipped; any other shape is a line. A range on a name the
+    judge does not measure, or a value it could not read, is a line too, so a misspelt
+    check never passes quietly. From audition() it also reports a snapshot that changed
+    nothing, a macro that did not move its measure (one way, for the measure it is named
+    for; the way its builder said) or went silent at one end, and modules over full
+    scale inside the patch."""
     lines: list[str] = []
     rules: dict[str, Any] = {}
     if defaults:
         rules.update(ANY_VOICE_CHECK)
     rules.update(check or {})
     for name, want in rules.items():
+        if _param_check(want):
+            lines += _judge_places(measured, name, want)
+            continue
         rng = parse_range(want)
         if rng is None:
+            if isinstance(want, (dict, list, tuple)):
+                lines.append(f"{name}: not judged, a check is a range, a description, or places with a range each "
+                             f"({{'at_s' or 'hz': [...], 'range': [...]}})")
             continue
         lo, hi = rng
         found = _values(measured, name)
         is_default = defaults and name in ANY_VOICE_CHECK and (check is None or name not in check)
         if found is None:
+            if name == "over_full_scale" and name not in measured:
+                continue            # the twin's report gives it (audition does); a measure alone cannot
             if not is_default:
                 lines.append(f"{name}: not judged, the judge has no measure by that name "
                              f"(it has {', '.join(MEASURE_NAMES)})")
@@ -755,8 +1221,11 @@ def _audition_lines(measured: dict) -> list[str]:
         if not m["moved"]:
             lines.append(f"{what}: {m['measure']} did not move from CC {m['values'][0]['cc']} to "
                          f"{m['values'][-1]['cc']} ({values})")
-        elif not m["one_way"]:
+        elif m["one_way"] is False:
             lines.append(f"{what}: {m['measure']} did not move one way ({values})")
+        elif m.get("as_cc_rises") and m.get("went") and m["went"] != m["as_cc_rises"]:
+            lines.append(f"{what}: {m['measure']} went {m['went']} as the CC rose; its builder says "
+                         f"{m['as_cc_rises']} ({values})")
         if not m["sound_at_both_ends"]:
             lines.append(f"{what}: no sound at one end of its range")
     for o in measured.get("over_full_scale") or ():
