@@ -86,8 +86,10 @@ SEED_FIELDS = ("wave", "semitones", "cents", "level")
 BED_SOUNDS: dict[str, dict] = {
     # dry: the gated seeds' share straight to the panner, the same on both sides; the rest of
     # each side is its own loop line. It sets how alike left and right are (a correlation of
-    # 0.1-0.6 is the aim). out_db: the output's trim, set on the twin so the designed bed
-    # peaks near -12 dBFS.
+    # 0.1-0.6 is the aim). out_db: the output's trim, set on the twin so the designed bed's
+    # play peaks at zoia_judge.TARGET_PEAK_DBFS (renders of all 64 s, seed 0: 'dread' read
+    # -11.72 dBFS at 6.0, 'machine room' -13.68 at 9.0, 'radio wash' -11.84 at 4.0). Its peak
+    # comes late (37-59 s in), so design_bed does not render it: see design_bed.
     "dread": {
         "description": "Occupation dread: a low saw root, a tritone that rubs against it and a sub octave; dark "
                        "repeats that pile up and turn metallic as Tension rises; slow drift",
@@ -96,7 +98,7 @@ BED_SOUNDS: dict[str, dict] = {
                   {"wave": "sine", "semitones": -12, "cents": -4, "level": 0.35}],
         "fm_top": 0.6, "tone": 6.0, "air": 0.3, "air_hz": 2000.0, "loop_filter": "lowpass", "loop_hz": 1000.0,
         "times_ms": [430.0, 610.0], "motion_hz": 0.05, "dissolve": 0.4, "decay_s": 3.0,
-        "attack_ms": 2500.0, "release_ms": 1500.0, "tension": 0.4, "note": 36, "dry": 0.1, "out_db": 6.0},
+        "attack_ms": 2500.0, "release_ms": 1500.0, "tension": 0.4, "note": 36, "dry": 0.1, "out_db": 5.7},
     "machine room": {
         "description": "A machine room: a square-wave hum, a whine an octave and a fifth up, ventilation noise; short "
                        "repeats that rattle, quicker drift",
@@ -105,7 +107,7 @@ BED_SOUNDS: dict[str, dict] = {
                   {"wave": "triangle", "semitones": 12, "cents": 5, "level": 0.5}],
         "fm_top": 0.4, "tone": 5.0, "air": 0.6, "air_hz": 1200.0, "loop_filter": "bandpass", "loop_hz": 900.0,
         "times_ms": [230.0, 310.0], "motion_hz": 0.11, "dissolve": 0.3, "decay_s": 2.0,
-        "attack_ms": 1200.0, "release_ms": 1200.0, "tension": 0.4, "note": 43, "dry": 0.05, "out_db": 9.0},
+        "attack_ms": 1200.0, "release_ms": 1200.0, "tension": 0.4, "note": 43, "dry": 0.05, "out_db": 10.7},
     "radio wash": {
         "description": "A far radio washing in and out: soft tones an octave and a fifth apart under band-limited "
                        "hiss, the loop rolled off above 1.8 kHz, a wide wet tail",
@@ -114,7 +116,7 @@ BED_SOUNDS: dict[str, dict] = {
                   {"wave": "triangle", "semitones": 7, "cents": -5, "level": 0.5}],
         "fm_top": 0.35, "tone": 8.0, "air": 0.7, "air_hz": 3000.0, "loop_filter": "lowpass", "loop_hz": 1800.0,
         "times_ms": [330.0, 470.0], "motion_hz": 0.09, "dissolve": 0.5, "decay_s": 3.0,
-        "attack_ms": 2000.0, "release_ms": 1500.0, "tension": 0.4, "note": 48, "dry": 0.22, "out_db": 4.0},
+        "attack_ms": 2000.0, "release_ms": 1500.0, "tension": 0.4, "note": 48, "dry": 0.22, "out_db": 3.8},
 }
 
 
@@ -408,6 +410,12 @@ def bed_spec(sound: str | dict, name: str | None = None, midi_channel: int = 1,
     return spec, notes
 
 
+def spec_out_db(spec: dict) -> float:
+    """The Audio Output's gain in a bed's spec (dB)."""
+    out = next(m for m in spec["modules"] if m["id"] == "out")
+    return float(str(out["params"]["gain"]).split()[0])
+
+
 def spec_at(spec: dict, ccs: dict[int, int] | None = None, every: int | None = None) -> dict:
     """The spec with its macros baked in at fixed CC values and taken out: each target's
     knob where the CC would put it. ccs: {cc: 0-127}; every: one value for every macro
@@ -428,8 +436,23 @@ def spec_at(spec: dict, ccs: dict[int, int] | None = None, every: int | None = N
 
 def design_bed(sound: str | dict, name: str | None = None, midi_channel: int = 1,
                first_cc: int = zv.FIRST_CC):
-    """compile_patch on bed_spec: (patch, report, notes)."""
+    """compile_patch on bed_spec: (patch, report, notes). Unlike the other builders it does
+    not render play to level it: a bed's peak comes anywhere in its minute (37 to 59 s in on
+    the presets, the 4 s windows 3-6 dB apart) and the twin takes about 100 s to render it.
+    The presets' out_db was set on such renders; the check holds the preview to it."""
+    from . import zoia_judge
     spec, notes = bed_spec(sound, name, midi_channel, first_cc)
     patch, report = zd.compile_patch(spec)
+    target = zoia_judge.TARGET_PEAK_DBFS
+    notes["check"]["peak_dbfs@first"] = [round(target - 1.0, 1), round(target + 1.0, 1)]
+    notes["level"] = {"target_dbfs": target, "output_gain_db": float(spec_out_db(spec)),
+                      "is": "the twin's level, set offline on a render of the whole of play for the presets: the "
+                            "pedal's is not yet measured"}
+    if isinstance(sound, dict):
+        notes["not_built"].append("the level: a bed's peak comes late in its minute and the twin takes about 100 s "
+                                  "to render it, so it is not set at design: preview it and move out_db by "
+                                  f"peak_dbfs@first's distance from {target:g} dBFS")
+    notes["assumes"].append(f"the level: play peaks at {target:g} dBFS on the twin (the presets' out_db was set on "
+                            "renders of all of play); the pedal's own level is not yet measured")
     notes["cpu_estimate_percent"] = round(report.cpu, 1)
     return patch, report, notes

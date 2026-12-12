@@ -66,7 +66,12 @@ def _cc(report, name):
 
 def _held(sound, note, seconds=4.0, snapshot_changes=None, seed=0):
     patch, report, notes = zr.design_resonator(sound)
-    snap = {**notes["cc_snapshot"], **{_cc(report, k): v for k, v in (snapshot_changes or {}).items()}}
+    names = {m["name"] for m in report.macros}
+    if (snapshot_changes or {}).get("Variation") == 0 and "Variation" not in names:
+        # a tuned sound has no Variation macro (its variation is fixed at the design): no variation
+        # is the same sound designed without it
+        patch, report, notes = zr.design_resonator({**zr.RESONATOR_SOUNDS[sound], "vary": 0.0})
+    snap = {**notes["cc_snapshot"], **{_cc(report, k): v for k, v in (snapshot_changes or {}).items() if k in names}}
     audio, twin = zt.render(patch, [(note, 100, 0.0, seconds)], cc_snapshot=snap, seconds=seconds, seed=seed)
     return audio[:, 0], twin, notes
 
@@ -244,7 +249,7 @@ def test_the_judge_reads_every_line_of_the_check_and_a_render_of_play_meets_it(s
 
 def test_the_macros_at_their_ends_put_nothing_over_full_scale():
     patch, report, notes = zr.design_resonator("bar")
-    loud = {**notes["cc_snapshot"], **{_cc(report, n): 127 for n in ("Hardness", "Brightness", "Variation")},
+    loud = {**notes["cc_snapshot"], **{_cc(report, n): 127 for n in ("Hardness", "Brightness")},
             _cc(report, "Damping"): 0}
     audio, twin = zt.render(patch, notes["play"], cc_snapshot=loud)
     assert twin.over_full_scale == []
@@ -293,3 +298,46 @@ def test_the_coded_twin_and_the_render_of_bar_agree_on_mode_frequencies_and_ring
     print("\nmode  design Hz  coded Hz   twin Hz   coded ring s  twin ring s")
     for m, hz, fc, ft, rc, rt in rows:
         print(f"{m:>4}  {hz:9.2f}  {fc:8.2f}  {ft:8.2f}  {rc:12.3f}  {rt:11.3f}")
+
+
+# ------------------------------------------------------------ task 3.2: macros and level
+
+def test_a_tuned_sound_keeps_its_variation_with_no_macro_and_says_why():
+    """Its moved modes ring 55-110 dB under the fundamental: the macro moved nothing audible."""
+    for sound in ("kalimba", "bar"):
+        patch, report, notes = zr.design_resonator(sound)
+        assert "Variation" not in {m["name"] for m in report.macros}
+        assert any(line.startswith("Variation as a macro") for line in notes["not_built"])
+        assert any(m["id"].startswith("vmul") for m in report.modules)
+
+
+def test_an_untuned_sound_keeps_its_variation_macro():
+    _, report, _ = zr.design_resonator("clank")
+    assert "Variation" in {m["name"] for m in report.macros}
+
+
+@pytest.mark.parametrize("sound", SOUNDS)
+def test_hardness_brightens_one_way_from_the_bottom_of_its_range_to_the_top(sound):
+    """The judge's reading of a struck note (overtones_db over its first STRIKE_S). Its top
+    half was dead on every preset and dipped at the top on 'struck metal'."""
+    patch, report, notes = zr.design_resonator(sound)
+    cc = _cc(report, "Hardness")
+    first = notes["play"][0]
+    row = {"note": first[0], "velocity": 100, "start": 0.05, "length": min(max(1.0, first[3]), 3.0)}
+    read = []
+    for value in zj.SWEEP_CCS:
+        audio, _ = zt.render(patch, [[first[0], 100, 0.05, row["length"]]], cc_snapshot={**notes["cc_snapshot"], cc: value},
+                             seconds=row["length"] + 0.5)
+        read.append(zj._held(audio, FS, row)["overtones_db"])
+    span = read[-1] - read[0]
+    assert span > 6.0, read
+    assert all(b >= a - 0.03 * span for a, b in zip(read, read[1:])), read
+
+
+@pytest.mark.parametrize("sound", SOUNDS)
+def test_the_first_hit_of_play_peaks_at_the_target_with_nothing_over_full_scale(sound):
+    patch, report, notes = zr.design_resonator(sound)
+    audio, twin = zt.render(patch, notes["play"], cc_snapshot=notes["cc_snapshot"], clip=False)
+    assert abs(zj.level_db(audio, FS, notes["play"]) - zj.TARGET_PEAK_DBFS) <= 1.0
+    assert twin.over_full_scale == []
+    assert any(line.startswith("the level") and "twin" in line for line in notes["assumes"])

@@ -55,8 +55,8 @@ def test_each_kind_builds_is_kept_listed_and_previewed(rig, kind, sound):
     assert out["kind"] == kind and out["macros"]
     record = json.loads((rig.store / f"{out['name']}.json").read_text(encoding="utf-8"))
     assert record["kind"] == kind and record["notes"]["cc_snapshot"]
-    if kind != "subtractive":
-        assert record["notes"]["play"] is not None and record["notes"]["check"]
+    assert record["notes"]["kind"] == kind and record["notes"]["check"]
+    assert record["notes"]["play"] or kind == "processor"       # a processor plays audio in, not notes
     assert [(p["name"], p["kind"]) for p in rig.zt.zoia_patch(action="list")["patches"]] == [(out["name"], kind)]
     prev = rig.zt.zoia_patch(action="preview", name=out["name"])
     audio, fs = sf.read(prev["wav"])
@@ -65,6 +65,27 @@ def test_each_kind_builds_is_kept_listed_and_previewed(rig, kind, sound):
     assert [m["name"] for m in prev["macros"]] == [m["name"] for m in out["macros"]]
     if kind == "bed":
         assert "correlation" in prev["measures"] and "prints" in prev
+
+
+def test_a_library_voice_previews_with_its_own_phrase_and_check(rig):
+    """The subtractive builder keeps the contract: preview plays its phrase (a bass line here)
+    and judges its check, with no phrase or checks of zoia_tools' own."""
+    rig.zt.zoia_patch(action="voice", sound="saw bass")
+    record = json.loads((rig.store / "Saw Bass.json").read_text(encoding="utf-8"))
+    prev = rig.zt.zoia_patch(action="preview", name="Saw Bass")
+    assert [n["name"] for n in prev["notes"]][:2] != ["C3", "E3"]
+    assert len(prev["notes"]) == len(record["notes"]["play"])
+    assert prev["judge"] == []
+
+
+def test_a_voice_stored_without_a_phrase_asks_to_be_designed_again(rig):
+    rig.zt.zoia_patch(action="voice", sound="saw bass")
+    path = rig.store / "Saw Bass.json"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    del record["notes"]["play"]
+    path.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(ValueError, match="design it again"):
+        rig.zt.zoia_patch(action="preview", name="Saw Bass")
 
 
 def test_a_preset_that_meets_its_own_check_previews_with_measures_and_no_judge_lines(rig):

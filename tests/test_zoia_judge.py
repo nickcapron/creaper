@@ -385,3 +385,40 @@ def test_a_struck_sounds_brightness_is_read_at_its_strike():
     bright = [m for m in report.macros if m["name"] == "Brightness"]
     sweep, = zj.audition(patch, notes["cc_snapshot"], notes["play"][:1], bright, sweep_ccs=(0, 64, 127))["macros"]
     assert sweep["measure"] == "overtones_db" and sweep["one_way"]
+
+
+# ------------------------------------------------- task 3.2: the measures macros now name
+
+def _struck_tone(decay_s, f0=220.0, seconds=1.5):
+    """A held note whose overtones (3 and 5 x f0) fall 20 dB over decay_s to a steady level."""
+    t = np.arange(int(seconds * FS)) / FS
+    over = 0.1 + 0.9 * np.exp(-t * math.log(10) / decay_s) if decay_s else np.full_like(t, 0.1)
+    x = np.sin(2 * math.pi * f0 * t) + over * (0.5 * np.sin(2 * math.pi * 3 * f0 * t) + 0.3 * np.sin(2 * math.pi * 5 * f0 * t))
+    return np.stack([x, x], axis=1) * 0.3
+
+
+def test_bright_ms_grows_with_how_long_the_overtones_take_to_settle():
+    row = {"note": 57, "velocity": 100, "start": 0.0, "length": 1.5}          # A3, 220 Hz
+    read = [zj._bright_ms(_struck_tone(d), FS, row) for d in (0.05, 0.15, 0.4)]
+    assert all(v is not None for v in read) and read[0] < read[1] < read[2], read
+
+
+def test_bright_ms_is_0_for_a_steady_note_and_none_for_one_still_falling_at_note_off():
+    row = {"note": 57, "velocity": 100, "start": 0.0, "length": 1.5}
+    assert zj._bright_ms(_struck_tone(0), FS, row) == 0.0
+    assert zj._bright_ms(_struck_tone(5.0), FS, row) is None
+
+
+def test_resonance_rise_reads_the_most_any_harmonic_rose_against_the_first_value():
+    rows = [{"harmonics_db": [-6.0, -9.5, -12.0]}, {"harmonics_db": [-5.0, -3.5, -12.0]}, {"harmonics_db": None}]
+    zj._resonance_rise(rows)
+    assert [r["resonance_rise_db"] for r in rows] == [0.0, 6.0, None]
+
+
+def test_width_db_is_the_floor_for_mono_and_rises_as_the_sides_part():
+    t = np.arange(FS) / FS
+    x = np.sin(2 * math.pi * 220 * t)
+    assert zj._width_db(np.stack([x, x], axis=1)) == zj.WIDTH_FLOOR_DB
+    narrow = zj._width_db(np.stack([x, 0.9 * x], axis=1))
+    wide = zj._width_db(np.stack([x, np.sin(2 * math.pi * 220 * t + 1.0)], axis=1))
+    assert zj.WIDTH_FLOOR_DB < narrow < wide

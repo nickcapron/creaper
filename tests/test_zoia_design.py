@@ -373,7 +373,7 @@ def test_each_effect_mix_has_its_own_macro():
     if bp is None:
         pytest.skip("no warm pad blueprint")
     bp["fx"] = {**(bp.get("fx") or {}), "chorus": 0.5, "delay": {"mix": 0.3, "ms": 300}}
-    patch, report, notes = zv.design_voice(bp, "Pad")
+    patch, report, notes = zv.design_voice(bp, "Pad", voices=2)   # room for both effects: short of CPU, the delay goes first
     cc = {m["name"]: m["cc"] for m in report.macros}
     assert notes["cc_snapshot"][cc["Chorus mix"]] == round(0.25 * 127)
     assert notes["cc_snapshot"][cc["Delay mix"]] == round(0.3 * 127)
@@ -621,8 +621,8 @@ def test_chorus_after_a_pan_takes_both_sides():
 
 def test_dropped_voices_are_reported():
     _, report, notes = zv.design_voice(sound_design.SOUNDS["sweep pad"]["blueprint"], "Sweep")
-    assert notes["voices"] < zv.POLY_VOICES          # the CPU budget takes one off
-    assert f"{zv.POLY_VOICES} voices would pass the CPU budget: built with {notes['voices']}" in notes["not_built"]
+    assert notes["paraphonic"] and notes["voices"] < zv.PARAPHONIC_VOICES     # the CPU budget takes some off
+    assert f"{zv.PARAPHONIC_VOICES} voices would pass the CPU budget: built with {notes['voices']}" in notes["not_built"]
 
 
 def test_macro_names_are_cleaned_for_the_zoias_screen():

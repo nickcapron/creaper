@@ -33,6 +33,7 @@ from typing import Any
 import numpy as np
 
 from . import zoia_design as zd
+from . import zoia_modules as zm
 from . import zoia_voice as zv
 from .zoia_judge import WITHOUT_SNAPSHOT
 
@@ -42,6 +43,9 @@ INDEX_MAX = 10 ** (zd.DB_MAX / 20)       # +12 dB: the most a connection gives
 RATIO_RANGE = (0.125, 16.0)
 DETUNE_SPAN_CENTS = 50.0                  # the Mod detune macro reaches this far either way
 PLAY_VELOCITY = 100
+INDEX_DECAY_TOP_MS = 3000.0               # the Index decay macro's top
+CHORD_SPREAD_DB = 4.0                     # the chord's peak with free-running phases: this far under its leveled one
+HOLD_MAX_S = 3.0                          # play's single notes are held up to this (zoia_judge's sweep holds as long)
 
 FIELDS = {"ratio", "mod_cents", "index", "index_env", "amp_env", "velocity_to_index", "voices", "one_shot",
           "register", "about"}
@@ -252,7 +256,10 @@ def fm_spec(sound: str | dict, name: str | None = None, voices: int | None = Non
         cc += 1
 
     macro("Index", [f"ix{v}.in_2" for v in range(n)], 0.0, 1.0, index_knob)
-    macro("Index decay", [f"ienv{v}.decay" for v in range(n)], 0.15, 0.85, iparams["decay"]["knob"])
+    # up to INDEX_DECAY_TOP_MS: past it the index barely falls while a note is held (the macro went
+    # to 12 s, and its top third sounded the same)
+    macro("Index decay", [f"ienv{v}.decay" for v in range(n)], 0.15, zm.knob("time60", INDEX_DECAY_TOP_MS),
+          iparams["decay"]["knob"])
     macro("Mod detune", [f"mod{v}.frequency" for v in range(n)], centre - span, centre + span, mod_knob)
     macro("Attack", [f"amp{v}.attack" for v in range(n)], 0.0, 0.8, aparams["attack"]["knob"])
     if one_shot:      # an attack-decay envelope has no release: its decay is the length
@@ -266,7 +273,10 @@ def fm_spec(sound: str | dict, name: str | None = None, voices: int | None = Non
     play = play_phrase(s, n)
     notes = {"kind": KIND, "sound": sound_name, "voices": n, "cc_snapshot": snapshot,
              "not_built": list(dict.fromkeys(said)), "assumes": list(ASSUMES),
-             "index_gain_db": round(20 * math.log10(gain), 2), "play": play, "check": check(built, n, play)}
+             "index_gain_db": round(20 * math.log10(gain), 2), "play": play, "check": check(built, n, play),
+             # how long the brightness lasts, not the held note's centroid: at 1:1 the timbre the decay leaves
+             # depends on the phase it leaves the pair at, and a low index barely moves the centroid at all
+             "macro_measures": {"Index decay": {"measure": "bright_ms", "as_cc_rises": "up"}}}
     if s.get("about"):
         notes["about"] = s["about"]
     return spec, notes
@@ -287,7 +297,9 @@ ASSUMES = (
 def design_fm(sound: str | dict, name: str | None = None, voices: int | None = None, midi_channel: int = 1,
               first_cc: int = zv.FIRST_CC):
     """compile_patch on fm_spec, dropping voices until the CPU estimate is under
-    zoia_design.CPU_WARN. Returns (patch, report, notes)."""
+    zoia_design.CPU_WARN, then zoia_voice.level_notes: the Audio Output's gain set so the
+    first note of play peaks at zoia_judge.TARGET_PEAK_DBFS on the twin. Returns (patch,
+    report, notes)."""
     _, s = _sound(sound)
     start = int(voices or s["voices"])
     last_error = None
@@ -303,6 +315,11 @@ def design_fm(sound: str | dict, name: str | None = None, voices: int | None = N
         if n != start:
             notes["not_built"].append(f"{start} voices would pass the CPU budget: built with {n} (the chord in "
                                       f"play has {n} notes and the next one steals)")
+        patch, report = zv.level_notes(spec, notes)
+        # the chord: under the ceiling level() keeps it from, by as much as free-running phases lower it
+        chord = notes["level"].get("chord_dbfs")
+        if chord is not None:
+            notes["check"]["peak_dbfs@#3"] = [round(chord - CHORD_SPREAD_DB, 1), zv.CHORD_CEILING_DBFS]
         return patch, report, notes
     raise last_error or zd.DesignError("no voice count fits")
 
@@ -375,7 +392,11 @@ def play_phrase(s: dict, n: int) -> list[list]:
         hold = 0.5
         tail = 1.25 * float(amp["decay_ms"]) / 1000 + 0.1
     else:
-        hold = max(1.0, 1.5 * float(amp["attack_ms"]) / 1000 + 0.6)
+        # long enough for the index envelope to rise and fall: a macro sweep holds the first note
+        # this long, and 'glass pad' (900 ms up, 1500 down) held 1.5 s showed its Index decay nothing
+        ienv = s["index_env"]
+        opens = (float(ienv["attack_ms"]) + float(ienv["decay_ms"])) / 1000
+        hold = round(min(max(1.0, 1.5 * float(amp["attack_ms"]) / 1000 + 0.6, opens), HOLD_MAX_S), 2)
         tail = 1.25 * float(amp["release_ms"]) / 1000 + 0.1
     step = round(hold + min(max(tail, 0.6), 3.5), 2)
     out = [[r - 12, PLAY_VELOCITY, 0.0, hold], [r, PLAY_VELOCITY, step, hold], [r + 12, PLAY_VELOCITY, 2 * step, hold]]

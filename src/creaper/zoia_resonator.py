@@ -36,13 +36,16 @@ import math
 import random
 
 from . import zoia_design as zd
+from . import zoia_judge as zj
 from . import zoia_modules as zm
 from . import zoia_voice as zv
 
 FS = 48000
 NOISE_POWER = 1.0 / 3.0          # white noise even between -1 and 1 (the twin's; the pedal's is not measured)
 MODE_LEVEL = 0.2                 # each mode's typical ring amplitude under a full strike: 14 dB under full scale
-TARGET_PEAK_DB = -10.0           # one hit of `play`, between the -14 and -6 dBFS a print should show
+PEAK_SPREAD_DB = 4.0             # each hit of play (tuned) or their median (untuned) within this of the target
+TUNED_HIT_DB = 2.0               # a sine-struck hit's peak sits this far either side (noise strikes its upper modes)
+UNTUNED_HIT_DB = 5.0             # one noise-struck hit can sit this far either side of the usual
 # a hit's peak over the modes' summed rms amplitude, measured on the twin: about 2 dB when a sine
 # rings the fundamental the same every time, 6.5 dB when noise rings every mode
 PEAK_OVER_RMS_DB = (2.0, 6.5)
@@ -52,6 +55,8 @@ VARIATION_DESIGN = 0.5           # the Variation macro's knob at the designed so
 # the strike's decay knob per unit of note CV that halves the strike an octave up: time60 is
 # 1.33 ms x 45113^k and an octave of note is 0.1 of a knob, so ln 2 / (0.1 x ln 45113) = 0.647
 STRIKE_KEY_TRACK = math.log(2.0) / (0.1 * math.log(60000.0 / 1.33))
+HARDNESS_WINDOW_S = 0.3        # _brightest_hardness counts each mode's ring this long at most
+
 FIELDS = ("ratios", "levels", "q", "strike_ms", "hardness", "release_ms", "vary", "moved", "tuned", "tone", "note",
           "description")
 
@@ -87,7 +92,7 @@ RESONATOR_SOUNDS: dict[str, dict] = {
     "clank": {
         "description": "A short dull hit on machinery: low-Q scattered modes and a hard strike, gone in a second",
         "ratios": [1.0, 1.59, 2.14, 2.83, 3.71, 4.95], "levels": [1.0, 0.9, 0.7, 0.6, 0.45, 0.3],
-        "q": [45.0, 40.0, 35.0, 30.0, 28.0, 25.0], "strike_ms": 6.0, "hardness": 10.0, "release_ms": 250.0,
+        "q": [45.0, 40.0, 35.0, 30.0, 28.0, 25.0], "strike_ms": 6.0, "hardness": 4.0, "release_ms": 250.0,
         "vary": 0.08, "moved": [1, 2, 4], "tuned": False, "tone": 0.0, "note": 43},
 }
 
@@ -104,6 +109,16 @@ def _lowpass_gain(f: float, cutoff: float) -> float:
     """An SV low-pass at resonance knob 0 (Q 1) at f."""
     x = f / cutoff
     return 1.0 / math.sqrt((1.0 - x * x) ** 2 + x * x)
+
+
+def _brightest_hardness(rings: list[dict]) -> float:
+    """The hardness (the strike's cutoff over the note) where the upper modes stand highest
+    against the fundamental, each mode's level times the strike low-pass's gain at it, its
+    energy counted over HARDNESS_WINDOW_S of its ring at most: the Hardness macro's top."""
+    def upper_over_fundamental(h: float) -> float:
+        energy = [(m["level"] * _lowpass_gain(m["ratio"], h)) ** 2 * min(m["ring_s"], HARDNESS_WINDOW_S) for m in rings]
+        return sum(energy[1:]) / energy[0]
+    return max((2 ** (k / 8) for k in range(49)), key=upper_over_fundamental)
 
 
 def _strike_energy(strike_ms: float) -> float:
@@ -275,7 +290,9 @@ def resonator_spec(sound: str | dict, name: str | None = None, midi_channel: int
         depth = 0.1 * math.log2(1.0 + vary) / VARIATION_DESIGN
         for i in moved:
             mods.append({"id": f"rnd{i}", "type": "random", "options": {"output": "-1..1", "new_value_on_trigger": "on"}})
-            mods.append({"id": f"vmul{i}", "type": "multiplier"})
+            # a tuned sound's Variation is no macro (see below): its depth is fixed at the design
+            mods.append({"id": f"vmul{i}", "type": "multiplier",
+                         **({"params": {"in_2": {"knob": VARIATION_DESIGN}}} if tuned else {})})
             conns += [[gate, f"rnd{i}.trigger"], [f"rnd{i}.cv_out", f"vmul{i}.in_1"],
                       [f"vmul{i}.cv_out", f"mode{i}.frequency", f"{depth * 100:.4f}%"]]
 
@@ -287,7 +304,9 @@ def resonator_spec(sound: str | dict, name: str | None = None, midi_channel: int
     rms = math.sqrt(expect_sq)
     noise_share = 1.0 - steady_sq / expect_sq
     peak_over = PEAK_OVER_RMS_DB[0] + (PEAK_OVER_RMS_DB[1] - PEAK_OVER_RMS_DB[0]) * noise_share
-    gain_db = TARGET_PEAK_DB - peak_over - 20.0 * math.log10(rms)
+    # a first guess at the output's gain, from the modes' expected level; design_resonator trims it
+    # to a render of play's first hit (zoia_voice.level)
+    gain_db = zj.TARGET_PEAK_DBFS - peak_over - 20.0 * math.log10(rms)
     if not -100.0 <= gain_db <= 20.0:
         raise zd.DesignError(f"the output would need {gain_db:+.1f} dB: check the levels")
     mods.append({"id": "out", "type": "audio_output", "params": {"gain": f"{gain_db:.2f} dB"}})
@@ -318,11 +337,26 @@ def resonator_spec(sound: str | dict, name: str | None = None, midi_channel: int
     down = min(math.log(10.0) / math.log(1000.0), min(q_knobs))          # most: every Q a tenth
     if up + down > 0.01:
         macro("Damping", [(f"mode{i}.resonance", k + up, k - down) for i, k in enumerate(q_knobs)], q_knobs[0])
-    lo_h, hi_h = max(hard_knob - 0.15, 0.0), min(hard_knob + 0.15, 0.75)
+    # from the strike's cutoff on the note (the darkest) to where it is brightest: past that the
+    # cutoff is over the modes that carry the energy and its Q 1 shoulder leaves them, so the
+    # sound stops changing and dulls a little (the range went to 2.8 times the design: its top
+    # half moved nothing, and 'struck metal' dipped at the top)
+    lo_h = 0.0
+    hi_h = min(max(hard_knob, 0.1 * math.log2(_brightest_hardness(rings))), 0.75)
     macro("Hardness", [("colour.frequency", lo_h, hi_h)], hard_knob)
     macro("Brightness", [("bright.level", 0.0, 1.0)], BRIGHT_DESIGN)
-    if moved and vary > 0:
+    if moved and vary > 0 and not tuned:
         macro("Variation", [(f"vmul{i}.in_2", 0.0, 1.0) for i in moved], VARIATION_DESIGN)
+    elif moved and vary > 0:
+        # the modes a tuned sound can move are its upper ones, which ring far under the fundamental
+        # and die fast ('kalimba' and 'bar': 55-110 dB under it, so the macro moved nothing audible);
+        # the ones that carry its energy are the fundamental and the first overtone, and moving
+        # those a few per cent from hit to hit is heard as the note (or its octave) going out of tune
+        skipped.append("Variation as a macro: on a tuned sound the modes that carry the energy are the fundamental "
+                       "and the first overtone, and moving them hit to hit is heard as a tuning wobble; the upper "
+                       "modes it may move ring 30 dB or more under the fundamental and die within 0.2 s. The "
+                       f"designed variation stays (modes {', '.join(map(str, moved))}, {vary * 100:.0f} % either way), "
+                       "with no CC")
 
     # what it cannot do, and what it rests on
     skipped.append("inharmonicity as one macro: not built (each mode's ratio is its own knob; spreading them "
@@ -373,7 +407,8 @@ def resonator_spec(sound: str | dict, name: str | None = None, midi_channel: int
                 "range": [[round(f / w * 0.97, 1), round(f * w * 1.03, 1)] for f, w in zip(hz, wide)]}
     still = [i for i in range(n) if i not in moved]
     check = {
-        ("peak_dbfs" if tone else "median_peak_dbfs"): [-14.0, -6.0],
+        ("peak_dbfs" if tone else "median_peak_dbfs"): [zj.TARGET_PEAK_DBFS - PEAK_SPREAD_DB,
+                                                         zj.TARGET_PEAK_DBFS + PEAK_SPREAD_DB],
         "peak_dbfs_of": "each hit" if tone else "the median of the hits in play (one hit can be 5 dB either side)",
         "over_full_scale": "none: no module's output passes full scale",
         "mode_hz@#0": windows(note),
@@ -403,8 +438,15 @@ def resonator_spec(sound: str | dict, name: str | None = None, midi_channel: int
 
 def design_resonator(sound: str | dict, name: str | None = None, midi_channel: int = 1,
                      first_cc: int = zv.FIRST_CC):
-    """compile_patch on resonator_spec: (patch, report, notes)."""
+    """compile_patch on resonator_spec, then zoia_voice.level_notes: the Audio Output's gain
+    trimmed so play's first hit peaks at zoia_judge.TARGET_PEAK_DBFS on the twin (seed 0).
+    Returns (patch, report, notes)."""
     spec, notes = resonator_spec(sound, name, midi_channel, first_cc)
-    patch, report = zd.compile_patch(spec)
+    patch, report = zv.level_notes(spec, notes)
+    # the first hit is the target at the twin's seed 0; another seed's (or a print's) is within the
+    # spread the noise in the strike gives it
+    t = notes["level"]["target_dbfs"]
+    spread = UNTUNED_HIT_DB if notes["check"].get("median_peak_dbfs") else TUNED_HIT_DB
+    notes["check"]["peak_dbfs@first"] = [round(t - spread, 1), round(t + spread, 1)]
     notes["cpu_estimate_percent"] = round(report.cpu, 1)
     return patch, report, notes

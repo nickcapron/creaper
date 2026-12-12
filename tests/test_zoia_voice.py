@@ -77,10 +77,17 @@ def test_a_voice_that_can_thump_gets_a_30_hz_high_pass(sound):
     assert _option(patch, report, "hpf", "lowpass_output") == "off"
 
 
-@pytest.mark.parametrize("sound", ["sub bass", "string pad", "pluck", "wind"])
+@pytest.mark.parametrize("sound", ["sub bass", "string pad", "wind"])
 def test_a_voice_with_nothing_below_hearing_has_no_high_pass(sound):
     spec, _ = zv.voice_spec(_bp(sound), "T")
     assert "hpf" not in _ids(spec)
+
+
+@pytest.mark.parametrize("sound", ["pwm pad", "pluck"])
+def test_a_pulse_that_is_not_square_gets_the_high_pass_for_its_dc(sound):
+    """'pwm pad' read -32 dBFS of DC: a lopsided wave through a low-pass that passes it."""
+    spec, _ = zv.voice_spec(_bp(sound), "T")
+    assert "hpf" in _ids(spec)
 
 
 def test_an_amp_lfo_asks_for_the_high_pass_and_one_filter_serves_before_the_stereo_effects():
@@ -250,12 +257,13 @@ def test_the_cutoff_macro_brightens_one_way_on_saw_lead():
     assert all(b > a for a, b in zip(centroids, centroids[1:])), centroids
 
 
-def test_the_cutoff_macro_tops_out_at_12_khz_at_middle_c():
+def test_the_cutoff_macro_tops_out_at_12_khz_at_the_root_of_its_test_phrase():
     spec, _ = zv.voice_spec(_bp("saw lead"), "T")
     top = next(m for m in spec["macros"] if m["name"] == "Cutoff")["to"][0]["to"]["knob"]
     flt = _bp("saw lead")["filter"]
-    at_c4 = zm.CURVES["freq"].from_knob(top + flt["key_track"] * (60 - 21) / 120)
-    assert at_c4 == pytest.approx(zv.CUTOFF_TOP_HZ, rel=1e-6)
+    root = zv._register(*zv._library_family(_bp("saw lead")))
+    at_root = zm.CURVES["freq"].from_knob(top + flt["key_track"] * (root - 21) / 120)
+    assert at_root == pytest.approx(zv.CUTOFF_TOP_HZ, rel=1e-6)
 
 
 def test_a_designed_value_outside_a_macros_range_widens_it_instead_of_holding_the_cc():
@@ -303,3 +311,94 @@ def test_an_amp_attack_under_2_ms_is_built_at_2_ms_and_said():
     amp = _ids(spec)["amp0"]
     assert amp["params"]["attack"]["knob"] == pytest.approx(zm.knob("time60", zv.MIN_AMP_ATTACK_MS))
     assert any(line.startswith("amp attack 1 ms: built at 2 ms") for line in notes["not_built"])
+
+
+# ------------------------------------------------------------- task 3.2: pads and one level
+
+def _peak(audio, a, b):
+    part = audio[int(a * FS):int(b * FS)]
+    return 20 * math.log10(max(float(np.abs(part).max()), 1e-12))
+
+
+@pytest.mark.parametrize("sound", ["warm pad", "string pad"])
+def test_warm_pad_and_string_pad_build_paraphonic_with_five_voices_under_the_cpu_line(sound):
+    """The brief asked for six or more. Two oscillators a voice cost 12.4 % (an Oscillator is
+    6 %), so five is the most under zoia_design.CPU_WARN: six read 85 %."""
+    patch, report, notes = zv.design_voice(_bp(sound), sound.title())
+    assert notes["paraphonic"] and notes["voices"] >= 5
+    assert report.cpu <= zd.CPU_WARN
+    ids = {m["id"] for m in report.modules}
+    assert "flt" in ids and "flt0" not in ids                       # one filter, shared
+    if _bp(sound)["filter"].get("env_octaves"):                      # its envelope can't follow each note
+        assert any("per note" in line for line in notes["not_built"])
+
+
+def test_a_pluck_whose_filter_envelope_shapes_each_note_keeps_a_filter_per_voice():
+    _, _, notes = zv.design_voice(_bp("pluck"), "Pluck")
+    assert not notes["paraphonic"]
+
+
+def test_a_bell_with_sustain_0_is_struck_not_a_pad_and_keeps_a_filter_per_voice():
+    assert not zv.is_pad(_bp("bell"))
+    _, _, notes = zv.design_voice(_bp("bell"), "Bell")
+    assert not notes["paraphonic"]
+
+
+def test_a_chord_change_leaves_the_first_chords_tail_sounding_300_ms_into_the_second():
+    """Two three-note chords on five voices: the sixth note takes one released voice, the
+    other two of the first chord ring on through their release."""
+    patch, report, notes = zv.design_voice(_bp("string pad"), "String Pad")
+    first = [[n, 100, 0.0, 1.0] for n in (48, 52, 55)]         # C3 E3 G3
+    second = [[n, 100, 1.0, 1.0] for n in (50, 53, 57)]        # D3 F3 A3
+    both, _ = zt.render(patch, first + second, cc_snapshot=notes["cc_snapshot"], seconds=2.0)
+    alone, _ = zt.render(patch, first, cc_snapshot=notes["cc_snapshot"], seconds=2.0)
+    window = slice(int(1.25 * FS), int(1.35 * FS))
+
+    def at(audio, note):
+        x = audio[window, 0] * np.hanning(window.stop - window.start)
+        s = np.abs(np.fft.rfft(x, 1 << 16))
+        f = np.fft.rfftfreq(1 << 16, 1 / FS)
+        hz = zj.note_hz(note)
+        return float(s[np.abs(f - hz) < 0.02 * hz].max())
+    kept = [n for n in (48, 52, 55) if at(both, n) > 0.5 * at(alone, n)]
+    assert len(kept) >= 2, kept
+
+
+def test_a_delay_that_does_not_fit_goes_before_a_voice_does():
+    bp = _bp("sweep pad")
+    assert (bp.get("fx") or {}).get("delay")
+    _, report, notes = zv.design_voice(bp, "Sweep Pad")
+    without = {**bp, "fx": {k: v for k, v in bp["fx"].items() if k != "delay"}}
+    _, _, notes_without = zv.design_voice(without, "Sweep Pad")
+    assert "delay" not in {m["id"] for m in report.modules}
+    assert any(line.startswith("delay: left out") and "REAPER" in line for line in notes["not_built"])
+    assert notes["voices"] == notes_without["voices"]
+
+
+@pytest.mark.parametrize("sound", SOUNDS)
+def test_every_library_sound_keeps_the_builder_contract(sound):
+    _, _, notes = zv.design_voice(_bp(sound), sound.title())
+    assert notes["kind"] == "subtractive"
+    assert notes["play"] and notes["check"]["how"]
+    assert {k.split("@")[0] for k in notes["check"] if k != "how"} <= set(zj.MEASURE_NAMES)
+    assert any("level" in line for line in notes["assumes"])
+
+
+@pytest.mark.parametrize("sound", SOUNDS)
+def test_every_library_sounds_first_note_peaks_at_the_target_and_nothing_passes_full_scale(sound):
+    """Within 1 dB of zoia_judge.TARGET_PEAK_DBFS, or of the lower target its notes give (a
+    chord in play that would pass -3 dBFS lowers it, and says so)."""
+    patch, report, notes = zv.design_voice(_bp(sound), sound.title())
+    target = notes["level"]["target_dbfs"]
+    if target < zj.TARGET_PEAK_DBFS - 0.01:
+        assert any(line.startswith("the level target") for line in notes["not_built"])
+    audio, twin = zt.render(patch, notes["play"], cc_snapshot=notes["cc_snapshot"], clip=False)
+    assert abs(zj.level_db(audio, FS, notes["play"]) - target) <= 1.0
+    assert twin.over_full_scale == []
+    assert 20 * math.log10(float(np.abs(audio).max())) < zv.CHORD_CEILING_DBFS
+
+
+def test_the_level_renders_only_the_first_note_and_a_chord():
+    _, _, notes = zv.design_voice(_bp("warm pad"), "Warm Pad")
+    total = max(p[2] + p[3] for p in notes["play"])
+    assert notes["level"]["rendered_s"] < total

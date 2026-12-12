@@ -12,6 +12,7 @@ import pytest
 from creaper import zoia
 from creaper import zoia_bed as zb
 from creaper import zoia_design as zd
+from creaper import zoia_judge as zj
 from creaper import zoia_twin as zt
 from creaper import zoia_voice as zv
 
@@ -182,3 +183,30 @@ def test_left_and_right_are_not_the_same_signal():
     corr = float(np.corrcoef(left, right)[0, 1])
     assert corr < 0.95
     assert not np.allclose(left, right)
+
+
+# -------------------------------------------------------------------- the level (task 3.2)
+
+@pytest.mark.parametrize("sound", SOUNDS)
+def test_the_check_holds_plays_peak_to_the_target_and_says_the_level_is_the_twins(sound):
+    _, _, notes = zb.design_bed(sound)
+    t = zj.TARGET_PEAK_DBFS
+    assert notes["check"]["peak_dbfs@first"] == [t - 1.0, t + 1.0]
+    assert notes["level"]["target_dbfs"] == t
+    assert any(line.startswith("the level") and "twin" in line for line in notes["assumes"])
+
+
+def test_a_bed_of_your_own_is_told_how_to_set_its_level():
+    _, _, notes = zb.design_bed({**zb.BED_SOUNDS["dread"], "out_db": 0.0})
+    assert any(line.startswith("the level") and "out_db" in line for line in notes["not_built"])
+
+
+def test_radio_wash_reaches_the_target_by_18_s_and_stays_under_full_scale():
+    """A bed peaks late (37-59 s into play on the presets: their out_db was set on renders of
+    all 64 s, about 100 s each on the twin). 'radio wash' is within 1 dB of its peak by 17 s,
+    so 18 s of it shows its level."""
+    patch, _, notes = zb.design_bed("radio wash")
+    audio, report = _render(patch, notes, notes["cc_snapshot"], 18.0, length=notes["play"][0][3])
+    peak = 20 * math.log10(float(np.abs(audio).max()))
+    assert zj.TARGET_PEAK_DBFS - 1.0 <= peak <= zj.TARGET_PEAK_DBFS + 1.0
+    assert report.over_full_scale == []

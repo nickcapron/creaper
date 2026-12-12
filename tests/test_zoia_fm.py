@@ -271,7 +271,8 @@ def test_the_coded_twin_of_fm_bell_matches_the_render():
     index_macro = next(m for m in spec["macros"] if m["name"] == "Index")
     knob = notes["cc_snapshot"][index_macro["cc"]] / 127
     index = 10 ** (notes["index_gain_db"] / 20) * knob * (1 - s["velocity_to_index"] + s["velocity_to_index"] * 100 / 127)
-    y = _coded_fm(s, index, note, hold, seconds, 10 ** (-12.04 / 20))
+    # each of four voices at -12.04 dB, then the output's trim to the level target
+    y = _coded_fm(s, index, note, hold, seconds, 10 ** ((-12.04 + notes["level"]["output_gain_db"]) / 20))
     assert notes["voices"] == 4
 
     frame = int(0.02 * FS)
@@ -288,3 +289,47 @@ def test_the_coded_twin_of_fm_bell_matches_the_render():
           f"{max(cent_diff):.1f} % at most ({', '.join(f'{a:.2f}/{b:.2f}' for a, b in cent)})")
     assert level_diff.max() < 1.0
     assert max(cent_diff) < 5.0
+
+
+# ------------------------------------------------------------ task 3.2: level and Index decay
+
+@pytest.mark.parametrize("name", list(fm.FM_SOUNDS))
+def test_the_first_note_of_play_peaks_at_the_target_and_the_chord_under_minus_3_dbfs(name):
+    """Within 1 dB of zoia_judge.TARGET_PEAK_DBFS, or of the lower target the notes give and
+    say: an n-note chord of sines peaks up to n times one note, so the target comes down to
+    keep it under -3 dBFS."""
+    patch, report, notes = fm.design_fm(name)
+    target = notes["level"]["target_dbfs"]
+    if target < zj.TARGET_PEAK_DBFS - 0.01:
+        assert any(line.startswith("the level target") for line in notes["not_built"])
+    audio, twin = zt.render(patch, notes["play"], cc_snapshot=notes["cc_snapshot"], clip=False)
+    assert abs(zj.level_db(audio, FS, notes["play"]) - target) <= 1.0
+    assert 20 * math.log10(float(np.abs(audio).max())) < zv.CHORD_CEILING_DBFS
+    assert twin.over_full_scale == []
+
+
+@pytest.mark.parametrize("name", list(fm.FM_SOUNDS))
+def test_index_decay_lengthens_the_brightness_one_way(name):
+    """Read by bright_ms, not the held note's centroid: at 1:1 the timbre the decay leaves
+    depends on the phase it leaves the pair at ('metal bass' read 51, 44, 43, 66, 93 Hz), and
+    a low index barely moves the centroid ('glass pad': 137 to 139 Hz)."""
+    patch, report, notes = fm.design_fm(name)
+    assert notes["macro_measures"]["Index decay"]["measure"] == "bright_ms"
+    cc = next(m["cc"] for m in report.macros if m["name"] == "Index decay")
+    first = notes["play"][0]
+    hold = min(max(zj.SWEEP_HOLD_S, first[3]), zj.SWEEP_MAX_HOLD_S)
+    row = {"note": first[0], "velocity": first[1], "start": 0.05, "length": hold}
+    read = []
+    for value in zj.SWEEP_CCS:
+        audio, _ = zt.render(patch, [[first[0], first[1], 0.05, hold]], cc_snapshot={**notes["cc_snapshot"], cc: value},
+                             seconds=hold + 0.5)
+        ms = zj._bright_ms(audio, FS, row)
+        read.append(math.inf if ms is None else ms)
+    assert read[-1] > read[0] and all(b >= a for a, b in zip(read, read[1:])), read
+
+
+def test_a_held_note_lasts_long_enough_for_the_index_envelope_to_rise_and_fall():
+    s = fm.FM_SOUNDS["glass pad"]
+    _, notes = fm.fm_spec("glass pad")
+    env = s["index_env"]
+    assert notes["play"][0][3] >= min((env["attack_ms"] + env["decay_ms"]) / 1000, fm.HOLD_MAX_S)

@@ -76,6 +76,13 @@ REPEAT_WINDOW_S = 0.2            # and hits are compared over their first 0.2 s,
 PARTIAL_FLOOR_DB = 40.0          # partials within this much of a hit's strongest are compared between hits
 CENTROID_WINDOW_S = 0.05         # centroid_over_f0 at a moment: the 50 ms around it
 RING_FIT_DB = (6.0, 40.0)        # ring_s: a line through a mode's level from this far under its top to this far
+WIDTH_FLOOR_DB = -100.0          # width_db of a mono sound (left and right the same)
+BRIGHT_SETTLED_DB = 1.5          # bright_ms: the overtones this near where the note ends have settled
+BRIGHT_AUDIBLE_DB = 40.0         # bright_ms reads slices within this much of the note's loudest
+BRIGHT_LATE_MIN_DB = 0.25        # and more than this
+BRIGHT_LATE_SHARE = 0.1         # a fall of more than this share of it in the note's last quarter: not settled
+BRIGHT_PERIODS = 8.0             # read over slices of this many periods of the note (20-100 ms)
+RISE_FLOOR_DB = 50.0             # resonance_rise_db reads the harmonics within this much of the fundamental
 
 # The checks every voice is held to (sound review 4.2, "for any voice"), under a
 # builder's own: a builder's check of the same name wins. Skipped when there is nothing
@@ -863,10 +870,92 @@ def _held(audio: np.ndarray, fs: float, row: dict, repeat: bool = False) -> dict
     f0 = note.get("pitch_hz") or note_hz(row["note"])
     out["centroid_hz"] = _round(_centroid_above(held, fs, f0 / 2), 0)
     out["resonance_db"] = _resonance(held[len(held) // 4:], fs, f0)
+    out["harmonics_db"] = _harmonic_levels(held[len(held) // 4:], fs, f0)
+    out["width_db"] = _width_db(audio[a:off]) if audio.ndim == 2 else None
     decay = note.get("decay_to_minus_20_db_ms")
     out["struck"] = decay is not None and decay < row["length"] * 1000
     out["overtones_db"] = _overtones_db(held[:int(STRIKE_S * fs)] if out["struck"] else held, fs, f0)
     return out
+
+
+def _bright_ms(audio: np.ndarray, fs: float, row: dict) -> float | None:
+    """How long a held note's brightness takes to settle: from where its overtones_db
+    (over slices of BRIGHT_PERIODS of the note, a quarter of one apart) is highest to where
+    it first comes within BRIGHT_SETTLED_DB of where the note ends (ms). 0 when it never
+    stood that far over its end (an envelope too fast to see); None when it is still
+    falling at the note-off (longer than the note). For an index or filter envelope's
+    decay, where the held note's centroid can read the timbre the decay leaves rather than
+    how long it took: an FM pair at 1:1 sustains brighter or darker by the phase the decay
+    leaves between them ('metal bass': centroid 51, 44, 43, 66, 93 Hz over its Index decay)."""
+    mono = _mono(audio)
+    f0 = note_hz(row["note"])
+    a, off = int(row["start"] * fs), int((row["start"] + row["length"]) * fs)
+    size = int(min(max(BRIGHT_PERIODS / f0, 0.02), 0.1) * fs)
+    hop = max(size // 4, 1)
+    starts = range(a, off - size + 1, hop)
+    rms = [float(np.sqrt(np.mean(np.square(mono[i:i + size])))) for i in starts]
+    loud = max(rms, default=0.0) * 10 ** (-BRIGHT_AUDIBLE_DB / 20)
+    # read only while the note is audible: a note that dies while held (a one-shot) ends where it does
+    trace = [_overtones_db(mono[i:i + size], fs, f0) if r > loud else None for i, r in zip(starts, rms)]
+    last = max((i for i, v in enumerate(trace) if v is not None), default=-1)
+    trace = trace[:last + 1]
+    known = [(i, v) for i, v in enumerate(trace) if v is not None]
+    if len(known) < 8:
+        return None
+    end = float(np.mean([v for _, v in known[-3:]]))
+    top_i, top = max(known, key=lambda iv: iv[1])
+    if top - end <= BRIGHT_SETTLED_DB:
+        return 0.0
+    # still falling: a line through the second half of the reading drops more over the last quarter
+    # than BRIGHT_LATE_SHARE of the whole fall (a line, so a beating pair's wobble does not count)
+    half = [(i, v) for i, v in known if i >= len(trace) / 2]
+    if len(half) >= 4:
+        slope = float(np.polyfit([i for i, _ in half], [v for _, v in half], 1)[0])
+        if -slope * len(trace) / 4 > max(BRIGHT_LATE_MIN_DB, BRIGHT_LATE_SHARE * (top - end)):
+            return None
+    settled = next((i for i, v in known if i > top_i and v <= end + BRIGHT_SETTLED_DB), None)
+    if settled is None:
+        return None
+    return round((settled - top_i) * hop / fs * 1000.0, 1)
+
+
+def _harmonic_levels(x: np.ndarray, fs: float, f0: float) -> list[float] | None:
+    """Harmonics 2-16 against the fundamental (dB), for resonance_rise_db."""
+    if len(x) < 2048 or not np.any(x):
+        return None
+    try:
+        return zp.harmonics(x, fs, f0, 16)
+    except ZeroDivisionError:
+        return None
+
+
+def _resonance_rise(rows: list[dict]) -> None:
+    """resonance_rise_db in each sweep row: the most any harmonic (one within
+    RISE_FLOOR_DB of the fundamental at the sweep's first value) rose against that first
+    value. A resonant filter lifts every harmonic near its cutoff more as its Q rises, so
+    this goes one way where resonance_db (the highest harmonic over a line through them
+    all) need not: a narrow peak can fall between two harmonics."""
+    base = rows[0].get("harmonics_db") if rows else None
+    for r in rows:
+        now = r.get("harmonics_db")
+        if base is None or now is None:
+            r["resonance_rise_db"] = None
+            continue
+        rises = [b2 - b1 for b1, b2 in zip(base, now) if b1 > -RISE_FLOOR_DB]
+        r["resonance_rise_db"] = round(max(rises), 1) if rises else None
+
+
+def _width_db(frames: np.ndarray) -> float | None:
+    """The side (left minus right) against the mid while a note is held, dB: how far a
+    chorus or a pan has pulled the sides apart. WIDTH_FLOOR_DB for a mono sound. Read for
+    a macro that names it (a chorus's mix), not among the measures a sweep picks from."""
+    if frames.ndim != 2 or frames.shape[1] < 2 or not len(frames):
+        return None
+    mid = float(np.mean(np.square(frames[:, 0] + frames[:, 1])))
+    side = float(np.mean(np.square(frames[:, 0] - frames[:, 1])))
+    if mid <= 0:
+        return None
+    return round(max(10 * math.log10(side / mid) if side > 0 else WIDTH_FLOOR_DB, WIDTH_FLOOR_DB), 1)
 
 
 def _resonance(x: np.ndarray, fs: float, f0: float) -> float | None:
@@ -962,6 +1051,10 @@ def _sweep(zoia_twin: Any, patch: Any, snapshot: dict, mac: dict, first: dict, c
         audio, _ = zoia_twin.render(patch, notes=hits, cc_snapshot={**snapshot, cc: int(value)}, seconds=seconds,
                                     **options)
         rows.append(_held(audio, zoia_twin.FS, row, repeat))
+        if owned == "bright_ms":
+            rows[-1]["bright_ms"] = _bright_ms(audio, zoia_twin.FS, row)
+    if owned == "resonance_rise_db":
+        _resonance_rise(rows)
     want = (builder or {}).get("as_cc_rises")
     found = _sweep_result(name, cc, rows, ccs, owned, named, _HELD_MEASURES, want)
     if owned == "centroid_hz" and not found["moved"] and any(r["struck"] for r in rows):

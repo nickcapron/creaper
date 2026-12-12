@@ -76,8 +76,6 @@ PRESETS = {"fm": zoia_fm.FM_SOUNDS, "resonator": zoia_resonator.RESONATOR_SOUNDS
 # Weapons, impacts and explosions lost by ear to code-made ones (2026-11-26): not on the pedal.
 BATTLE_SOUNDS = ("zap", "explosion")
 TRANSITIONS = ("riser", "wind", "siren")
-DEFAULT_SCORE = [["C3", 100, 0.0, 0.6], ["C5", 100, 0.8, 0.6], ["C4", 90, 1.6, 1.2], ["E4", 90, 1.6, 1.2],
-                 ["G4", 90, 1.6, 1.2]]
 MAX_INPUT_S = 120.0
 
 
@@ -110,6 +108,13 @@ def _battle(asked: str) -> None:
                          f"still change a code-made one: kind='processor'")
 
 
+def _keeps_contract(kind: str, notes: dict) -> None:
+    """The builder contract: the preview plays the builder's play and judges its check."""
+    for key in ("kind", "play", "check"):
+        if key not in notes:
+            raise ValueError(f"the {kind} builder gave no {key!r}: it does not keep the builder contract")
+
+
 def _design(kind: str, sound: str | None, blueprint: dict | None, name: str | None, voices: int | None,
             midi_channel: int, first_cc: int, bpm: float) -> tuple[zoia.Patch, Any, dict, str, dict]:
     """(patch, report, notes, where it came from, what the record keeps of the request)."""
@@ -131,7 +136,7 @@ def _design(kind: str, sound: str | None, blueprint: dict | None, name: str | No
             source = "blueprint"
         label = name or (sound or "Voice").title()
         patch, report, notes = zv.design_voice(blueprint, label, voices, midi_channel, first_cc, bpm)
-        notes = {**notes, "kind": "subtractive"}
+        _keeps_contract("subtractive", notes)
         if key in TRANSITIONS:
             notes["use"] = (f"'{key}' builds as a music transition (into a drop, under a section change), not a game "
                             f"sound: game sounds are made in code (sound_design_guide('coded sounds'))")
@@ -152,9 +157,7 @@ def _design(kind: str, sound: str | None, blueprint: dict | None, name: str | No
         patch, report, notes = zoia_bed.design_bed(given, name, midi_channel, first_cc)
     else:
         patch, report, notes = zoia_processor.design_processor(given, name, midi_channel, first_cc)
-    for key in ("play", "check"):        # the builder contract: the preview plays play and judges check
-        if key not in notes:
-            raise ValueError(f"the {kind} builder gave no {key!r}: it does not keep the builder contract")
+    _keeps_contract(kind, notes)
     source = f"{kind} '{sound}'" if blueprint is None else f"{kind} blueprint"
     return patch, report, notes, source, {"sound": given}
 
@@ -218,7 +221,10 @@ def _preview(name: str, notes: list | None, audio: str | None) -> dict:
                 raise ValueError("notes: [[note, velocity, start s, length s], ...]") from None
             check = None
         else:
-            play = built.get("play") or DEFAULT_SCORE
+            play = built.get("play")
+            if not play:
+                raise ValueError(f"{patch.name} was designed before its builder gave a test phrase: design it again "
+                                 f"(action='voice'), or preview it with notes=")
             check = built.get("check")
         result, audio_out = zj.audition(patch, snapshot, play, macros, check=check,
                                         macro_measures=built.get("macro_measures"), return_audio=True, clip=False)
@@ -237,7 +243,7 @@ def _preview(name: str, notes: list | None, audio: str | None) -> dict:
                                                               "decay_to_minus_20_db_ms", "tail_ms", "centroid_hz")})
                         for n in result["notes"]]
         out["phrase"] = "yours (judged against the general checks only: the builder's check is for its own phrase)" \
-            if notes else ("the builder's test phrase" if built.get("play") else "a low and a high note, then a chord")
+            if notes else "the builder's test phrase"
     wav = _store() / f"{_safe(patch.name)}_preview.wav"
     sf.write(str(wav), audio_out, zoia_twin.FS, subtype="PCM_24")
     lines = zj.judge(result, check or {})
@@ -278,7 +284,7 @@ def zoia_patch(
     blueprint: Annotated[dict | None, Field(description=(
         "voice: the sound as fields: subtractive, sound_design_guide's in real units; other kinds, their preset "
         "table's (an unknown field's error lists them)"))] = None,
-    voices: Annotated[int | None, Field(ge=1, le=8, description="voice (subtractive, fm): how many notes at once (default 4 poly, 3 unison; fewer if CPU runs short)")] = None,
+    voices: Annotated[int | None, Field(ge=1, le=8, description="voice (subtractive, fm): how many notes at once (default 4 poly, 8 for a pad (one shared filter), 3 unison; fewer if CPU runs short)")] = None,
     midi_channel: Annotated[int, Field(ge=1, le=16, description="The MIDI channel the patch listens on: the ZOIA's in the hardware map")] = 1,
     first_cc: Annotated[int, Field(ge=1, le=110, description=f"voice: the macros take CCs from this one up ({_ranges(zv.SKIP_CCS)} skipped)")] = zv.FIRST_CC,
     bpm: Annotated[float, Field(gt=20, lt=400, description="voice (subtractive): the tempo synced LFOs and delays are set for")] = 120.0,
