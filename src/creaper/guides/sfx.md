@@ -17,6 +17,9 @@ Sound effects for a game or an app.
   per note, decay from 1 ms, filters and a sweep in Hz); tell the user the result may
   sound synthetic. Played sounds (interface sounds, horns, chimes, anything with a note in
   it), a hardware synth, an effects chain: build them here.
+- The ZOIA pedal is never the source for weapons, impacts or explosions: it plays
+  code-made sounds through its effects (kind="processor"), and makes continuous textures
+  and interface tones (guide("hardware")).
 - One project per family (new_project_tab). Each sound in its own region named as its
   file, all the regions in one add_marker(markers=[...]). 2-4 variations of each, named as
   the game expects (e.g. name, name_2, name_3): each differs (another layer, 1-2 semitones, another envelope);

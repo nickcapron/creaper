@@ -216,3 +216,100 @@ def test_compare_names_a_user_slot_the_session_changed(rig):
     mine.write_bytes(zoia.build(patch))
     found = rig.zt.zoia_probe(action="compare", path=str(after), before=str(rig.tmp / "backup"))
     assert [c["slot"] for c in found["user_slots_changed"]] == [12] and not found["user_slots_ok"]
+
+
+# ------------------------------------------------- the bank record and a part in a song
+
+@pytest.fixture
+def song(rig, monkeypatch):
+    """rig with a fake bridge: a ZOIA part pair at tracks 7-8, 120 BPM, and the notes already
+    on its MIDI track (state['notes'], in quarter notes from bar 5, where the old item starts)."""
+    from creaper import hardware_tools as hw
+    calls = []
+    state = {"notes": [], "items": []}
+
+    def call(cmd, **params):
+        calls.append((cmd, params))
+        if cmd == "hardware_tracks":
+            return {"hardware_tracks": [{"device": "ZOIA", "midi_track": {"number": 7, "name": "Pad (MIDI)"},
+                                         "audio_track": {"number": 8, "name": "Pad"}, "parts": state["items"],
+                                         "sounds": []}]}
+        if cmd == "get_tempo_map":
+            return {"start_tempo_bpm": 120.0, "changes": []}
+        if cmd == "create_midi_item":
+            return {"id": "{NEW}", "start": {"seconds": 8.0, "bar": 5, "beat": 1, "qn": 16.0}}
+        if cmd == "get_midi_notes":
+            return {"notes": [{"pitch": 60, "start": s, "length": 1.0} for s in state["notes"]]}
+        return {"added": len(params.get("events") or [])}
+    monkeypatch.setattr(rig.zt, "call", call)
+    monkeypatch.setattr(hw, "_devices", lambda: {"ZOIA": {"channel": 1}})
+    rig.calls, rig.state = calls, state
+    return rig
+
+
+def test_a_card_is_remembered_and_part_finds_the_slot(song):
+    song.zt.zoia_patch(action="voice", sound="acid bass")
+    out = song.zt.zoia_patch(action="card", slots={"40": "Acid Bass"}, dest=str(song.tmp / "to_zoia"))
+    assert "remembered" in out
+    bank = json.loads((song.store / "bank.json").read_text(encoding="utf-8"))
+    assert bank["40"]["name"] == "Acid Bass" and bank["40"]["cc_snapshot"] and bank["40"]["midi_channel"] == 1
+    part = song.zt.zoia_patch(action="part", name="acid bass", track="Pad", bar=5)
+    assert part["slot"] == 40 and part["program"] == 40 and "as last written to a card" in part["slot_source"]
+    # a later card replaces the slots it names and keeps the others
+    song.zt.zoia_patch(action="voice", sound="string pad")
+    song.zt.zoia_patch(action="card", slots={"41": "String Pad"}, dest=str(song.tmp / "to_zoia_2"))
+    song.zt.zoia_patch(action="card", slots={"40": "String Pad"}, dest=str(song.tmp / "to_zoia_3"))
+    bank = json.loads((song.store / "bank.json").read_text(encoding="utf-8"))
+    assert {s: e["name"] for s, e in bank.items()} == {"40": "String Pad", "41": "String Pad"}
+    with pytest.raises(ValueError, match="never been written to a card"):
+        song.zt.zoia_patch(action="part", name="Acid Bass", track="Pad", bar=5)
+    with pytest.raises(ValueError, match="slots 40, 41"):
+        song.zt.zoia_patch(action="part", name="String Pad", track="Pad", bar=5)
+    assert song.zt.zoia_patch(action="part", name="String Pad", track="Pad", bar=5, slot=41)["slot"] == 41
+
+
+def test_part_writes_the_program_change_then_the_ccs_the_settle_time_apart_on_the_patchs_channel(song):
+    song.zt.zoia_patch(action="voice", sound="acid bass", midi_channel=3)
+    song.zt.zoia_patch(action="card", slots={"40": "Acid Bass"}, dest=str(song.tmp / "to_zoia"))
+    part = song.zt.zoia_patch(action="part", name="Acid Bass", track="Pad", bar=5)
+    item = next(p for c, p in song.calls if c == "create_midi_item")
+    assert item["track"] == 7 and item["start_bar"] == 5 and item["name"].startswith("ZOIA patch: Acid Bass")
+    cc = next(p for c, p in song.calls if c == "add_midi_cc")
+    assert cc["channel"] == 3 and cc["events"][0] == {"position": 0.0, "cc": "program", "value": 40}
+    settle_qn = zp.SETTLE_S * 120 / 60
+    snapshot = json.loads((song.store / "bank.json").read_text(encoding="utf-8"))["40"]["cc_snapshot"]
+    assert {str(e["cc"]): e["value"] for e in cc["events"][1:]} == snapshot
+    assert all(e["position"] == pytest.approx(settle_qn) for e in cc["events"][1:])
+    assert part["first_note_from_qn"] > settle_qn and "SETTLE_S" in part["timing"] and "warning" not in part
+    # the hardware map has the ZOIA on channel 1, the patch listens on 3: said
+    assert any("channel 1" in n for n in part["notes"])
+
+
+def test_part_adds_the_program_offset_as_zoia_probe_does(song):
+    song.zt.zoia_patch(action="voice", sound="acid bass")
+    song.zt.zoia_patch(action="card", slots={"40": "Acid Bass"}, dest=str(song.tmp / "to_zoia"))
+    part = song.zt.zoia_patch(action="part", name="Acid Bass", track="Pad", bar=5, program_offset=1)
+    cc = next(p for c, p in song.calls if c == "add_midi_cc")
+    assert part["slot"] == 40 and part["program"] == 41
+    assert cc["events"][0] == {"position": 0.0, "cc": "program", "value": 41}
+
+
+def test_a_patch_never_written_to_a_card_is_an_error_that_says_so(song):
+    song.zt.zoia_patch(action="voice", sound="acid bass")
+    with pytest.raises(ValueError, match="never been written to a card.*action='card'"):
+        song.zt.zoia_patch(action="part", name="Acid Bass", track="Pad", bar=5)
+    assert song.calls == []
+
+
+def test_part_warns_about_notes_that_start_before_the_patch_has_settled(song):
+    song.zt.zoia_patch(action="voice", sound="acid bass")
+    song.zt.zoia_patch(action="card", slots={"40": "Acid Bass"}, dest=str(song.tmp / "to_zoia"))
+    song.state["items"] = [{"id": "{OLD}", "name": "ZOIA patch: Acid Bass (slot 40)", "start": {"qn": 16.0},
+                            "start_seconds": 8.0, "end_seconds": 9.0},
+                           {"id": "{NOTES}", "name": None, "start": {"qn": 16.0}, "start_seconds": 8.0, "end_seconds": 16.0}]
+    song.state["notes"] = [0.0, 1.0, 4.0]
+    part = song.zt.zoia_patch(action="part", name="Acid Bass", track="Pad", bar=5)
+    assert "2 note(s)" in part["warning"] and "a bar earlier" in part["warning"]
+    assert ("delete_item", {"item_id": "{OLD}"}) in song.calls and part["replaced"]
+    song.state["notes"] = [4.0]
+    assert "warning" not in song.zt.zoia_patch(action="part", name="Acid Bass", track="Pad", bar=5)

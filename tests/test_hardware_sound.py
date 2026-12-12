@@ -511,6 +511,18 @@ def test_printing_without_a_sound_or_notes_says_so(korg):
         hst.print_hardware("MK Lead")
 
 
+def test_a_zoia_part_that_selects_its_patch_is_not_told_the_song_lacks_its_sound(korg):
+    """A device with no profile used to hear that the song doesn't hold its sound. A ZOIA
+    part from zoia_patch(action='part') holds the slot's Program Change and CC snapshot."""
+    hw.save_hardware("ZOIA", midi_output="UM-ONE", audio_input=1, model="Empress ZOIA")
+    korg.part_device = "ZOIA"
+    assert "doesn't hold this part's sound" in hst.print_hardware("MK Lead")["warning"]
+    korg.parts = [{"id": "{Z1}", "name": hst.ZOIA_PART + "Acid Bass (slot 40)", "start_seconds": 4.0, "end_seconds": 5.2,
+                   "start": {"bar": 3, "beat": 1}, "sysex_count": 0, "sysex_events": []}, *korg.parts]
+    warning = hst.print_hardware("MK Lead")["warning"]
+    assert "selects this part's patch" in warning and "doesn't hold" not in warning and "imported" in warning
+
+
 class jsonstore_latency:
     """The hardware map with a measured latency for the microKORG, while the block runs."""
 

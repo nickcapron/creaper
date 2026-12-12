@@ -202,6 +202,24 @@ def test_the_hardware_guide_orders_the_flow():
     assert "offline renders can't hear the synth" in g and 'setup_hardware(action="level")' in g
 
 
+def test_the_hardware_guide_gives_the_zoia_steps_in_order():
+    """Preview on the twin before a card trip, the card, the part item that recalls the
+    sound in the song, then the print (task 4.1, 2026-12-12)."""
+    g = " ".join(jobs.text("hardware").split())
+    zoia = g[g.index("Empress ZOIA"):]
+    steps = [zoia.index(s) for s in ('action="preview"', 'action="card"', 'action="part"', "print_hardware")]
+    assert steps == sorted(steps)
+    for kind in ("subtractive", "fm", "resonator", "bed", "processor"):
+        assert f'"{kind}"' in zoia, kind
+    assert "Print dry" in zoia and "macro CCs" in zoia
+
+
+def test_the_sfx_guide_says_the_zoia_is_not_a_source_for_battle_sounds():
+    g = " ".join(jobs.text("sfx").split())
+    line = g[g.index("The ZOIA"):]
+    assert line.index("never the source for weapons, impacts or explosions") < line.index('kind="processor"') < 200
+
+
 def test_the_sfx_guide_carries_what_the_hold_the_line_job_lacked():
     """Fable's job, 2026-11-24: levels set by hand over nine export rounds, noise that moved
     on every render, swells wiped by write_automation, and no word that code does noise and

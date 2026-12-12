@@ -20,13 +20,20 @@ A hardware synth or effects device, played by creaper through the user's audio i
   in the export.
 - Recording settings and inputs: list_inputs, set_record_settings (guide("record")).
 - The Empress ZOIA (a modular synth and effects pedal) takes patches only from its microSD
-  card, and Program Change and CCs over MIDI. zoia_patch(action="voice", sound=) builds a
-  synth from a sound_design_guide sound, action="design" any other patch; action="card"
-  writes the folder the user imports (Config > Patches from SD), their own exported
-  patches as the base so no slot is lost. Then it plays like any synth on a
-  create_hardware_track pair: add_program_change for the slot and add_midi_cc with every
-  value of its CC snapshot at the part's first bar (the designed sound), then notes; shape the
-  sound with the macro CCs, not new card trips.
+  card, and Program Change and CCs over MIDI. zoia_patch(action="voice", kind=, sound=)
+  builds one: "subtractive" (a sound_design_guide sound: basses, leads, pads), "fm" (bells,
+  tines, alien tones), "resonator" (tuned percussion, struck metal), "bed" (an ambience,
+  printed at three Tension settings), "processor" (a sound made elsewhere, played through
+  the pedal); action="design" any other patch. Then, in this order:
+  1. action="preview" plays it on creaper's model of the pedal and judges it: fix what its
+     judge lines name before a card trip.
+  2. action="card" writes the folder the user imports (Config > Patches from SD), their
+     own exported patches as the base so no slot is lost. creaper remembers the slots.
+  3. On a create_hardware_track pair, action="part" (track=, bar=) at the part's first bar
+     writes the slot's Program Change and, after the settle time, its CC snapshot (the
+     designed sound). Then the notes, from the time it gives.
+  4. print_hardware. Print dry: delay and reverb in time with the song go in REAPER.
+  Shape the sound with the macro CCs (add_midi_cc), not new card trips.
 - Nothing about the ZOIA is confirmed on a pedal until its first card session:
   zoia_probe(action="plan") lists the test batch; build, select, score and analyze run it, in
   that tool's order. zoia_probe(action="select") also puts any slot and its CC snapshot under

@@ -43,6 +43,9 @@ SILENT_DBFS = -60.0
 DEAD_DBFS = -125.0
 HOT_DBFS = -0.3
 PATCH_LEAD_S = 0.5        # a sound written into the song is sent this long before its part
+# The name of the item zoia_patch(action='part') writes: a ZOIA slot's Program Change and CC
+# snapshot. hardware_tracks lists a part's items with their names, not their events.
+ZOIA_PART = "ZOIA patch: "
 _asked: set[str] = set()  # standing questions the user said yes to, in this server's lifetime
 
 
@@ -1278,6 +1281,12 @@ def print_hardware(
         out["sound"] = sound["sound"]
         if sound["end_seconds"] > start:
             mute_items.append(sound["id"])
+    elif link.profile is None and any((i.get("name") or "").startswith(ZOIA_PART) and i["start_seconds"] <= start + 0.01
+                                      for i in parts):
+        out["warning"] = (f"The song selects this part's patch (zoia_patch action='part'): its Program Change and CC "
+                          f"snapshot were printed with it, but the patch itself lives on "
+                          f"the {link.name}'s card. If the print doesn't sound designed, ask the user whether that "
+                          "card folder was imported (Config > Patches from SD).")
     elif link.profile is None:
         out["warning"] = (f"creaper has no profile for {link.name}, so the song doesn't hold this part's sound: it "
                           "was recorded with whatever the synth had. Before printing it again, the user puts the "

@@ -6,14 +6,18 @@ card folder for the ZOIA to import.
 The ZOIA takes patches only from its microSD card (Config > Patches from SD imports a
 whole folder); over MIDI it takes Program Change (which slot plays) and CCs. So a patch
 is built once, carried on the card once, and then shaped from REAPER with its CC macros.
-zoia_patch talks to neither the pedal nor REAPER; zoia_probe (the first card session's test
+zoia_patch never talks to the pedal; its card action remembers which slot got which patch
+(the bank record), and its part action writes a slot's Program Change and CC snapshot into
+the song so every print recalls the sound. zoia_probe (the first card session's test
 batch) selects slots over MIDI and writes its pass into the project."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -66,6 +70,142 @@ def _kept(name: str) -> tuple[zoia.Patch, dict]:
     if meta.exists():
         record = json.loads(meta.read_text(encoding="utf-8"))
     return zoia.read(path), record
+
+
+# ------------------------------------------------------------- the bank record
+# Which slot creaper last wrote which patch to, with what the part action needs to recall it.
+# creaper writes the folder; only the user imports it (Config > Patches from SD), so every
+# result that reads the record says "as last written to a card", never "on the pedal".
+
+def _bank_file() -> Path:
+    return _store() / "bank.json"
+
+
+def _bank() -> dict[str, dict]:
+    path = _bank_file()
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
+def _file_hash(name: str) -> str | None:
+    path = _store() / f"{_safe(name)}.bin"
+    return hashlib.sha1(path.read_bytes()).hexdigest() if path.exists() else None
+
+
+def _remember_card(dest: str, manifest: dict[str, dict], hashes: dict[str, str | None]) -> None:
+    """A later card replaces the slots it names and leaves the others' entries alone."""
+    bank = _bank()
+    when = datetime.now().isoformat(timespec="seconds")
+    for slot, entry in manifest.items():
+        bank[slot] = {**entry, "file_sha1": hashes.get(slot), "folder": str(dest), "written": when}
+    _bank_file().write_text(json.dumps(dict(sorted(bank.items(), key=lambda kv: int(kv[0]))), indent=1), encoding="utf-8")
+
+
+def _tempo_at(tempo: dict, bar: int) -> float:
+    """The tempo at a bar's first beat, from get_tempo_map."""
+    bpm = float(tempo["start_tempo_bpm"])
+    for change in tempo.get("changes") or []:
+        pos = change.get("position") or {}
+        if (pos.get("bar") or 1, pos.get("beat") or 1) <= (bar, 1) and change.get("bpm"):
+            bpm = float(change["bpm"])
+    return bpm
+
+
+def _part(name: str | None, track: str | int | None, bar: int | None, slot: int | None,
+          program_offset: int = 0) -> dict:
+    """One short MIDI item at the bar: the slot's Program Change, then after the settle time
+    every CC of the patch's snapshot, so the song recalls the designed sound wherever it plays."""
+    from . import hardware_sound_tools as hst     # here: that module loads after this one's imports
+    from . import hardware_tools as hw
+    if not name or track is None or bar is None:
+        raise ValueError("part needs name= (a patch written to a card), track= (the ZOIA's create_hardware_track "
+                         "pair) and bar= (where the part starts)")
+    bank = _bank()
+    same = lambda entry: _safe(entry.get("name") or "").lower() == _safe(name).lower()      # noqa: E731
+    if slot is None:
+        found = sorted(int(s) for s, e in bank.items() if same(e))
+        if not found:
+            held = ", ".join(f"{s}: {e.get('name')}" for s, e in bank.items())
+            raise ValueError(f"{name!r} has never been written to a card, so no slot holds it: action='card' puts it "
+                             f"in one first" + (f" (as last written to a card: {held})" if held else ""))
+        if len(found) > 1:
+            raise ValueError(f"{name} was written to slots {', '.join(map(str, found))}: slot= says which one plays")
+        slot = found[0]
+    notes: list[str] = []
+    entry = bank.get(str(slot))
+    if entry is not None and same(entry):
+        written = (f"slot {slot} holds {entry['name']} as last written to a card ({entry.get('folder')}, "
+                   f"{entry.get('written')}); creaper can't tell whether the user imported that folder")
+        now = _file_hash(entry["name"])
+        if entry.get("file_sha1") and now and now != entry["file_sha1"]:
+            notes.append(f"{entry['name']} was designed again after that card: the slot holds the earlier design, and "
+                         f"its CC snapshot is the one written here. action='card' carries the new one")
+    else:
+        patch, record = _kept(name)
+        written = (f"slot {slot} held {entry.get('name')} as last written to a card, not {patch.name}" if entry else
+                   f"creaper has no record of writing slot {slot}") + f": slot={slot} is taken on your word"
+        entry = {"name": patch.name, "kind": record.get("kind"), "cc_snapshot": record.get("cc_snapshot"),
+                 "midi_channel": record.get("midi_channel")}
+    if not entry.get("midi_channel"):
+        notes.append(f"{entry['name']} has no MIDI channel on record (a patch from a description): channel 1 was used")
+    channel = int(entry.get("midi_channel") or 1)
+    snapshot = {int(k): int(v) for k, v in (entry.get("cc_snapshot") or {}).items()}
+
+    part = call("hardware_tracks", track=track)["hardware_tracks"][0]
+    midi = part["midi_track"]
+    try:
+        key, device = hw._device(part.get("device") or "")
+        heard = hw.midi_channel(key, device)
+    except ValueError:
+        heard = None
+    if heard and heard != channel:
+        notes.append(f"the hardware map has {key} on channel {heard}, and {entry['name']} listens on {channel}: these "
+                     f"went on {channel}. Design it again with midi_channel={heard} (and a new card), or fix the map")
+    bpm = _tempo_at(call("get_tempo_map"), bar)
+    settle_qn = zp.SETTLE_S * bpm / 60.0
+    program = slot + program_offset                    # as zoia_probe select and score send it
+    if not 0 <= program <= 127:
+        raise ValueError(f"slot {slot} with program_offset {program_offset} is program {program}: 0-127")
+    first_qn = (zp.SETTLE_S + zp.CC_GAP_S) * bpm / 60.0
+    item = call("create_midi_item", track=midi["number"], start_bar=bar, length_qn=round(first_qn, 5),
+                name=f"{hst.ZOIA_PART}{entry['name']} (slot {slot})")
+    events = [{"position": 0.0, "cc": "program", "value": program}]
+    events += [{"position": round(settle_qn, 5), "cc": cc, "value": v} for cc, v in sorted(snapshot.items())]
+    call("add_midi_cc", item_id=item["id"], channel=channel, events=events)
+
+    at = float(item["start"]["qn"])
+    begins = float(item["start"].get("seconds") or 0.0)
+    replaced, early = 0, []
+    for other in part.get("parts") or []:
+        o_at = float(other["start"]["qn"])
+        if (other.get("name") or "").startswith(hst.ZOIA_PART) and abs(o_at - at) < 0.01:
+            call("delete_item", item_id=other["id"])     # an earlier part item at this bar: this one replaces it
+            replaced += 1
+            continue
+        if o_at < at + first_qn and float(other.get("end_seconds") or 0.0) > begins:
+            early += [o_at + n["start"] - at for n in call("get_midi_notes", item_id=other["id"]).get("notes", [])
+                      if -0.001 <= o_at + n["start"] - at < first_qn - 0.001]
+    out: dict[str, Any] = {
+        "item_id": item["id"], "track": midi.get("name"), "patch": entry["name"], "slot": slot, "program": program,
+        "channel": channel, "ccs": {str(k): v for k, v in sorted(snapshot.items())},
+        "first_note_from_qn": round(first_qn, 3),
+        "timing": (f"the Program Change at bar {bar}; the CCs {zp.SETTLE_S:g} s later (the settle time, "
+                   f"zoia_probe.SETTLE_S: not yet measured on the pedal, the first card session times it); notes from "
+                   f"{first_qn:.2f} quarter notes after the bar line ({zp.SETTLE_S + zp.CC_GAP_S:g} s at {bpm:g} BPM)"),
+        "slot_source": written,
+        "next": "notes on this MIDI track from first_note_from_qn on; print_hardware; move the macro CCs (add_midi_cc) "
+                "to shape the sound, not another card",
+    }
+    if replaced:
+        out["replaced"] = "an earlier ZOIA patch item at this bar"
+    if early:
+        out["warning"] = (f"{len(early)} note(s) on {midi.get('name')} start before the patch has loaded and its CCs "
+                          f"have arrived (the first {min(early):.2f} quarter notes after the bar line, the earliest "
+                          f"safe one {first_qn:.2f}): move them later, or write the part item a bar earlier")
+    if not snapshot:
+        notes.append(f"{entry['name']} has no CC snapshot on record: only the Program Change was written")
+    if notes:
+        out["notes"] = notes
+    return out
 
 
 # The patch types: each builder keeps the builder contract (zoia_voice's): (patch, report,
@@ -269,14 +409,16 @@ def _preview(name: str, notes: list | None, audio: str | None) -> dict:
 
 @tool()
 def zoia_patch(
-    action: Annotated[Literal["modules", "voice", "design", "list", "describe", "preview", "card"], Field(description=(
+    action: Annotated[Literal["modules", "voice", "design", "list", "describe", "preview", "card", "part"], Field(description=(
         "modules: the module catalogue (module= for one type's options and blocks). voice: a patch of a kind (kind=) "
         "from its preset (sound=) or fields (blueprint=). design: any patch from a description (spec=). list: the "
         "patches designed so far. describe: a patch file (path=, e.g. one the user exported) or a designed one "
         "(name=). preview: play a designed patch (name=) on creaper's software model of the ZOIA with its CC "
         "snapshot and its builder's test phrase (a processor: a test hit, or audio=): a WAV, the measures, a sweep "
         "of each macro, and judge lines where it misses its builder's check (none: it met it; a bed takes about a "
-        "minute). card: a folder for the ZOIA's 'Patches from SD' with designed patches in chosen slots"))],
+        "minute). card: a folder for the ZOIA's 'Patches from SD' with designed patches in chosen slots (remembered). "
+        "part: the Program Change for a carded patch's slot and its CC snapshot, written into the song (name=, "
+        "track=, bar=)"))],
     name: Annotated[str | None, Field(description="The patch's name (16 characters: letters, digits, space, - .)")] = None,
     kind: Annotated[Literal[KINDS], Field(description="voice: the patch type (see the tool's description)")] = "subtractive",
     sound: Annotated[str | None, Field(description=(
@@ -301,6 +443,10 @@ def zoia_patch(
         "preview: your own phrase instead of the builder's, [[note, velocity, start s, length s], ...], e.g. "
         "[['C3', 100, 0, 0.5]]"))] = None,
     audio: Annotated[str | None, Field(description="preview: a sound file to play through the patch (a processor), instead of its test hit")] = None,
+    track: Annotated[str | int | None, Field(description="part: the ZOIA's create_hardware_track pair (either track)")] = None,
+    bar: Annotated[int | None, Field(ge=1, description="part: the bar the Program Change goes at (the part's first bar)")] = None,
+    slot: Annotated[int | None, Field(ge=0, le=63, description="part: the slot to select, instead of the one the patch was last written to")] = None,
+    program_offset: Annotated[int, Field(ge=-1, le=1, description="part: added to the program number; 1 if the pedal shows the slot one below the one asked for (as zoia_probe's)")] = 0,
 ) -> dict:
     """Patches for the user's Empress ZOIA, a modular synth and effects pedal: creaper
     designs them, the card carries them, MIDI plays and shapes them.
@@ -312,19 +458,21 @@ def zoia_patch(
     played through the pedal. Battle sounds (zap, explosion) are made in code, not here.
     Delay and reverb in time with the song belong in REAPER. Its cc_snapshot is the
     designed sound: the macros sit at the bottom of their ranges until CCs arrive, so
-    after the Program Change that selects the slot, send every snapshot CC (add_midi_cc
-    on the part's MIDI track at its first bar); then move CCs to shape it without another
-    card trip. Anything else: action='design' with a description; action='modules' says
-    what each module's blocks are called.
+    every snapshot CC follows the Program Change that selects the slot (action='part'
+    writes both); then move CCs to shape it without another card trip. Anything else:
+    action='design' with a description; action='modules' says what each module's blocks
+    are called.
 
     To the pedal: action='card' writes a folder the user imports with Config > Patches
     from SD. The ZOIA imports a whole folder, so give path= the folder of the user's own
     exported patches (Config > Patches to SD first): theirs are copied and only the named
     slots change. Never a slot holding a patch they care about, nor their start patch.
     Check on the unit before trusting a patch: 'unverified' lists what isn't yet confirmed
-    on a real ZOIA, warnings what would be heard. Then play it like any hardware synth:
-    the ZOIA in the hardware map, create_hardware_track, add_program_change to the slot,
-    the CC snapshot, notes, print_hardware, and measure."""
+    on a real ZOIA, warnings what would be heard. creaper remembers which slot each card
+    gave which patch. Then play it like any hardware synth: the ZOIA in the hardware map,
+    create_hardware_track, action='part' at the part's first bar (the slot's Program
+    Change, then after the settle time the CC snapshot: it says when notes may start),
+    notes, print_hardware, and measure."""
     if action == "modules":
         return zm.catalogue(module)
     if action == "list":
@@ -401,6 +549,7 @@ def zoia_patch(
             raise ValueError("card needs slots= {'slot': 'designed name'} and dest= (a folder on the card)")
         chosen: dict[int, zoia.Patch] = {}
         manifest: dict[str, Any] = {}
+        hashes: dict[str, str | None] = {}
         for slot_text, pname in slots.items():
             try:
                 slot = int(slot_text)
@@ -412,6 +561,7 @@ def zoia_patch(
             chosen[slot] = patch
             manifest[str(slot)] = {"name": patch.name, "kind": record.get("kind"), "cc_snapshot": record.get("cc_snapshot"),
                                    "macros": record.get("macros"), "midi_channel": record.get("midi_channel")}
+            hashes[str(slot)] = _file_hash(pname)
         # refuse before asking: a question whose answer can only fail is noise
         if Path(dest).exists():
             raise ValueError(f"{dest} already exists: give a new folder name (nothing is ever written into an existing one)")
@@ -428,7 +578,13 @@ def zoia_patch(
         # slots first: the question is cut at 240 characters, and the slots are what the user is agreeing to
         confirm_with_user(f"ZOIA card, slots {listing}; a new folder {dest}"
                           + (f", your other patches copied from {Path(path).name}" if path else ", with no base folder (only these patches)"))
-        return zd.write_bank(dest, chosen, base=path, manifest=manifest)
+        out = zd.write_bank(dest, chosen, base=path, manifest=manifest)
+        _remember_card(dest, manifest, hashes)
+        out["remembered"] = ("which slot got which patch, as last written to a card: after the user imports the "
+                             "folder, action='part' writes a slot's Program Change and CC snapshot into the song")
+        return out
+    if action == "part":
+        return _part(name, track, bar, slot, program_offset)
     raise ValueError(f"unknown action {action!r}")
 
 

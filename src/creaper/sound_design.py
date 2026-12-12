@@ -28,7 +28,9 @@ Blueprint fields (all optional; what's left out stays at the synth's plain sound
                    "pwm": 0-1 (LFO1 moves the width)}
     osc_mod       "sync" | "ring" (what osc2 does to/with osc1)
     noise         0-1
-    filter        {"type": lp24 | lp12 | bp | hp, "cutoff_hz": n, "resonance": 0-1,
+    filter        {"type": lp24 | lp12 | bp | hp, "cutoff_hz": n (at C4, middle C, where the
+                   filter tracks the keys: 350 with key_track 0.4 is 152 Hz at C1),
+                   "resonance": 0-1,
                    "env_octaves": how far the filter envelope opens it (negative closes),
                    "key_track": 0-1 (1 = follows the keys exactly), "velocity": 0-1}
     filter_env, amp_env   {"attack_ms", "decay_ms", "sustain": 0-1, "release_ms"}
