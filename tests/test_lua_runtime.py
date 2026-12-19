@@ -52,7 +52,7 @@ def test_the_bridge_loads_and_answers_without_starting_its_loop(rig, bridge):
 
 def test_a_function_the_fake_lacks_fails_loudly(rig, bridge):
     with pytest.raises(BridgeError, match=r"fake reaper has no '\w+'") as failure:
-        bridge.call("project_state")
+        bridge.call("get_tempo_map")
     assert failure.value.traceback                       # a bug, not a fail(): it has a traceback
 
 

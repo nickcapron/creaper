@@ -45,6 +45,15 @@ STOP_PROMPT_HELP = (
 )
 
 
+# A command that ran out of time either never reached REAPER or is still running in it.
+# Doing the second kind again would do it twice, so the error says which it was.
+NOT_TAKEN_HELP = "REAPER hadn't started on this, and it has been withdrawn: nothing changed, so it's safe to try again."
+TAKEN_HELP = (
+    "REAPER had already started on this and may still finish it: before trying again, look at the "
+    "project (get_project_overview, get_track_details) to see whether the change is there, or it could be made twice."
+)
+
+
 def system32(*parts: str) -> str:
     """A Windows system program by its full path. Started by bare name, Windows looks in
     the working directory first, which may be a folder someone else filled."""
@@ -119,6 +128,9 @@ class Bridge:
         # Told about every command once it's answered or has failed: (cmd, seconds, ok).
         # The server's timing log listens here, so no bridge call goes unrecorded.
         self.observer: Callable[[str, float, bool], None] | None = None
+        # Which turn and tool call the next command belongs to ({"turn": ..., "job": ...}):
+        # the bridge names its undo steps after them, so a whole turn can be taken back.
+        self.undo_group: Callable[[], dict[str, str]] | None = None
 
     @property
     def request_path(self) -> Path:
@@ -208,7 +220,8 @@ class Bridge:
             if beat is None:
                 raise BridgeError(NOT_RUNNING_HELP)
         request_id = uuid.uuid4().hex
-        body = json.dumps({"id": request_id, "cmd": cmd, "params": params})
+        group = self.undo_group() if self.undo_group else {}
+        body = json.dumps({**group, "id": request_id, "cmd": cmd, "params": params})
         if int(beat.get("protocol", 1)) >= 2:
             # Own request and response files: any number of clients can talk at once.
             requests, responses = self.directory / "requests", self.directory / "responses"
@@ -266,12 +279,12 @@ class Bridge:
             if response.get("traceback"):
                 message += "\n" + response["traceback"]
             raise BridgeError(message)
-        _remove(request_path)  # not picked up yet: withdraw it
+        withdrawn = _withdraw(request_path)
         if self.stop_prompt_open():
-            raise BridgeError(STOP_PROMPT_HELP)
+            raise BridgeError(STOP_PROMPT_HELP + ("" if withdrawn else " " + TAKEN_HELP))
         raise BridgeError(
             f"REAPER didn't answer within {timeout:.0f} seconds. "
-            "It may be busy or showing a dialog that needs closing."
+            "It may be busy or showing a dialog that needs closing. " + (NOT_TAKEN_HELP if withdrawn else TAKEN_HELP)
         )
 
 
@@ -293,6 +306,16 @@ def _retry(action: Callable[[], Any], attempts: int = 50) -> Any:
             if attempt == attempts - 1:
                 raise
             time.sleep(0.01)
+
+
+def _withdraw(path: Path) -> bool:
+    """Takes back a request the bridge hasn't claimed. False when it's gone (the bridge
+    renames a request to claim it) or can't be told."""
+    try:
+        _retry(path.unlink, attempts=20)
+        return True
+    except OSError:
+        return False
 
 
 def _remove(path: Path) -> None:

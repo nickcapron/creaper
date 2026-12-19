@@ -28,6 +28,7 @@ import os
 import statistics
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,7 @@ from . import convstate
 LOG_NAME = "timing.jsonl"
 LOG_MAX_BYTES = 2_000_000
 STATUS_FILE_ENV = "CREAPER_STATUS_FILE"
+TURN_ENV = "CREAPER_TURN"
 # REAPER, and the panel inside it, stand still during a render. The line about a render
 # is written just before it starts, so the panel gets this long to read and draw it first.
 STATUS_SETTLE_S = 0.15
@@ -88,8 +90,10 @@ def begin(tool: str) -> dict:
     """Starts timing a tool call. The record travels with the call (a context variable:
     tools run in threads, several at once), so bridge commands and renders count
     towards the call that made them."""
+    outer = _current.get()
     record = {"tool": tool, "start": time.monotonic(), "renders": 0, "cache_hits": 0, "bridge_calls": 0,
-              "stage": None, "usual": None, "outer": _current.get()}
+              "stage": None, "usual": None, "outer": outer,
+              "job": outer["job"] if outer else uuid.uuid4().hex}   # a tool inside a tool is the same job
     record["token"] = _current.set(record)
     return record
 
@@ -113,6 +117,14 @@ def finish(record: dict, ok: bool, error: Any = None, skipped: bool = False) -> 
     _append(entry)
     if record.get("said"):
         _write_status("")   # the tool is done: its line goes
+
+
+def undo_group() -> dict[str, str]:
+    """The turn and the tool call a bridge command belongs to, for the names of its undo
+    steps (Bridge.undo_group). The panel names the turn: one server per message."""
+    record = _current.get()
+    group = {"turn": os.environ.get(TURN_ENV, "").strip(), "job": record["job"] if record else ""}
+    return {k: v for k, v in group.items() if v}
 
 
 def bridge_call(cmd: str, seconds: float, ok: bool) -> None:
