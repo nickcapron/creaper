@@ -25,11 +25,13 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
 from . import jobs
 from .instructions import INSTRUCTIONS, PANEL_ENV
+from .timing import TURN_ENV
 
 PANEL_PROMPT = (
     "You are creaper, a chat panel docked inside REAPER. The user is working in REAPER "
@@ -442,6 +444,16 @@ def conversation_env(request: dict) -> dict[str, str]:
     return env
 
 
+def undone_note(request: dict) -> str:
+    """What to add to the message when the user pressed the panel's "Undo last turn" since
+    the last one: Claude would otherwise go on as if its changes were still there."""
+    steps = request.get("undone_steps")
+    if not isinstance(steps, int) or steps < 1:
+        return ""
+    return (f"\n\n[From creaper, not typed by the user: since the last message they pressed \"Undo last turn\" in the "
+            f"panel, which took back {steps} undo step(s) of your changes. Look at the project before relying on them.]")
+
+
 def _turn(request: dict, workdir: Path, cancel_path: Path | None, emit: Callable[..., None]) -> tuple[bool, bool]:
     claude = find_claude(request.get("claude"))
     if not claude:
@@ -453,7 +465,8 @@ def _turn(request: dict, workdir: Path, cancel_path: Path | None, emit: Callable
     python = Path(sys.executable)
     if python.name.lower() == "pythonw.exe":
         python = python.with_name("python.exe")
-    env: dict[str, str] = {PANEL_ENV: "1"}   # the server sends a pointer, not its instructions a second time
+    env: dict[str, str] = {PANEL_ENV: "1",   # the server sends a pointer, not its instructions a second time
+                           TURN_ENV: uuid.uuid4().hex}   # its undo steps are named after this turn
     if request.get("resource_path"):
         env["CREAPER_REAPER_RESOURCE_PATH"] = request["resource_path"]
     if request.get("confirm"):
@@ -476,8 +489,8 @@ def _turn(request: dict, workdir: Path, cancel_path: Path | None, emit: Callable
             return False, True  # stopped (or given up on) before Claude started
         translator = Translator(emit)
         cmd = build_command(claude, "mcp.json", session_id, request.get("model"), prompt_file)
-        code, stderr, cancelled = run_claude(cmd, expand_slash_command(request["prompt"]), workdir, translator,
-                                             cancel_path)
+        code, stderr, cancelled = run_claude(cmd, expand_slash_command(request["prompt"]) + undone_note(request),
+                                             workdir, translator, cancel_path)
         if cancelled:
             return False, True
         if translator.tools_missing:

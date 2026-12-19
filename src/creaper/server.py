@@ -43,6 +43,7 @@ INSTRUCTIONS = _instructions.INSTRUCTIONS   # the text itself, and why it's orde
 mcp = MCPServer("creaper", instructions=_instructions.for_server())
 bridge = Bridge()
 bridge.observer = timing.bridge_call   # every bridge command gets a line in the timing log
+bridge.undo_group = timing.undo_group  # and its undo steps are named after its turn and tool call
 drum_maps = DrumMaps(bridge.directory / "drum_maps.json")
 sound_library = SoundLibrary(bridge.directory / "sounds")
 knowledge = Knowledge(bridge.directory / "knowledge.json")
@@ -896,15 +897,44 @@ def transport(
 
 
 @tool()
-def undo(steps: Annotated[int, Field(ge=1, le=50, description=(
-        "How many undo steps to go back. A simple edit is one step; a job that changes many things "
-        "(auto_mix, master_to_target, place_loop...) is several"))] = 1) -> dict:
-    """Undoes the most recent changes in REAPER, like Ctrl+Z: whatever was done last,
-    by Claude or by the user, one undo step at a time. Use it to back out a change
-    that made things worse; check the returned step names to see whether a whole job
-    was taken back. (auto_mix also saves a copy of the project before it starts.)
-    Returns the name of each step undone."""
-    return call("undo", steps=steps)
+def undo(
+    steps: Annotated[int, Field(ge=1, le=50, description=(
+        "With scope 'steps': how many undo steps to go back, like pressing Ctrl+Z"))] = 1,
+    scope: Annotated[Literal["steps", "tool", "turn"], Field(description=(
+        "'tool': everything the last tool call that changed something did (one auto_mix is about 100 steps). "
+        "'turn': everything since the user's message that led to the last changes. "
+        "'steps': the last `steps` undo steps, whoever made them"))] = "steps",
+) -> dict:
+    """Undoes the most recent changes in REAPER. To take back a tool call or everything a
+    message led to, use scope 'tool' or 'turn': they undo Claude's steps only and stop at
+    an edit of the user's. Scope 'steps' is Ctrl+Z: whatever was done last, by Claude or
+    by the user. Works on the active project tab. Outside creaper's chat panel creaper
+    can't see where a message starts, so there 'turn' is the last tool call.
+    Returns the steps undone, and what stopped it."""
+    if scope == "steps":
+        return call("undo", steps=steps)
+    undone: list[str] = []
+    result: dict = {}
+    while True:
+        result = call("undo_group", timeout=120.0, scope=scope, group=result.get("group"))
+        undone += result.get("undone") or []
+        if not result.get("more"):
+            break
+    out: dict = {"steps_undone": len(undone)}
+    if undone:
+        out["undone"] = undone if len(undone) <= 12 else [*undone[:6], f"... {len(undone) - 12} more ...", *undone[-6:]]
+    next_step = result.get("next_step")
+    if not undone:
+        out["note"] = (f"nothing undone: the last change, \"{next_step}\", isn't one creaper can match to a tool call "
+                       "(probably the user's own). Ask the user before undoing it with scope 'steps'."
+                       if next_step else "there's nothing to undo in this project")
+    elif result.get("complete") is False:
+        out["note"] = (f"stopped at \"{next_step}\", a change made in between that isn't part of it: what came before "
+                       "that is still in the project" if next_step else
+                       "REAPER's undo history ends here, so earlier changes are still in the project")
+    if result.get("other_tabs"):
+        out["other_tabs"] = "it also changed another project tab: switch_project_tab there and undo again"
+    return out
 
 
 @tool()

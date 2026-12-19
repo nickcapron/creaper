@@ -1,6 +1,6 @@
 -- @description creaper chat: talk to Claude from a dockable panel inside REAPER
 -- @author nickcapron
--- @version 0.64.0
+-- @version 0.65.0
 -- @link https://github.com/nickcapron/creaper
 -- @about
 --   A chat panel for creaper. Messages go to your own Claude Code (your Claude
@@ -28,6 +28,8 @@ local function join(...) return table.concat({ ... }, SEP) end
 math.randomseed(os.time())
 local BRIDGE_DIR = join(reaper.GetResourcePath(), "creaper")
 local CHAT_DIR = join(BRIDGE_DIR, "chat")
+local REQUESTS_DIR = join(BRIDGE_DIR, "requests")
+local RESPONSES_DIR = join(BRIDGE_DIR, "responses")
 local CONFIG_PATH = join(BRIDGE_DIR, "chat_config.json")
 local STATE_PATH = join(BRIDGE_DIR, "chat_state.json")
 local BRIDGE_SCRIPT = SCRIPT_DIR .. "creaper_bridge.lua"
@@ -122,6 +124,76 @@ local function start_bridge()
   if command and command > 0 then reaper.Main_OnCommand(command, 0) end
 end
 
+-------------------------------------------------------------------- undo
+
+-- "Undo last turn": the bridge takes back every step of the latest turn that changed this
+-- project, and stops at an edit of the user's (undo_group there). It works in short
+-- pieces and answers more = true until it's done; each piece is one request.
+local UNDO_WAIT_S = 120
+local undoing -- nil, or { id, group, steps, asked }
+
+local function ask_undo()
+  undoing.id = string.format("panel_%d_%04d", os.time(), math.random(0, 9999))
+  undoing.asked = reaper.time_precise()
+  return write_file(join(REQUESTS_DIR, undoing.id .. ".json"), json.encode({
+    id = undoing.id, cmd = "undo_group", params = { scope = "turn", group = undoing.group },
+  }))
+end
+
+local function end_undo(role, text)
+  -- Claude can't see this happen: the next message tells it.
+  if undoing.steps > 0 then state.undone_steps = (state.undone_steps or 0) + undoing.steps end
+  undoing = nil
+  add_message(role, text)
+  save_state()
+end
+
+local function start_undo()
+  if turn or undoing then return end
+  if not bridge_running() then
+    add_message("error", "Nothing undone: the bridge isn't running. Press Start bridge, then try again.")
+    return
+  end
+  undoing = { steps = 0 }
+  if not ask_undo() then end_undo("error", "Couldn't write to " .. REQUESTS_DIR .. ", so nothing was undone.") end
+end
+
+local function poll_undo()
+  if not undoing then return end
+  local path = join(RESPONSES_DIR, undoing.id .. ".json")
+  local answer = read_json(path)
+  if not answer then
+    if reaper.time_precise() - undoing.asked > UNDO_WAIT_S then
+      os.remove(join(REQUESTS_DIR, undoing.id .. ".json"))
+      end_undo("error", "REAPER didn't answer, so the undo may be unfinished. View > Undo History shows where it is.")
+    end
+    return
+  end
+  os.remove(path)
+  if not answer.ok then return end_undo("error", "The undo stopped: " .. tostring(answer.error)) end
+  local result = answer.result
+  undoing.steps = undoing.steps + #(result.undone or {})
+  undoing.group = result.group
+  if result.more then
+    if not ask_undo() then end_undo("error", "The undo stopped partway: couldn't write to " .. REQUESTS_DIR .. ".") end
+    return
+  end
+  local steps, next_step = undoing.steps, result.next_step
+  if steps == 0 then
+    return end_undo("info", next_step
+      and "Nothing undone: the last change, \"" .. next_step .. "\", isn't from one of Claude's turns. Ctrl+Z undoes it."
+      or "There's nothing to undo in this project.")
+  end
+  local text = "Undid Claude's last turn (" .. steps .. (steps == 1 and " step)." or " steps).")
+  if result.complete == false then
+    text = "Undid " .. steps .. (steps == 1 and " step" or " steps") .. " of Claude's last turn, then stopped at "
+      .. (next_step and "\"" .. next_step .. "\", which isn't part of it. What Claude did before that is still there."
+        or "the end of REAPER's undo history. What Claude did before that is still there.")
+  end
+  if result.other_tabs then text = text .. " That turn also changed another project tab." end
+  end_undo("info", text)
+end
+
 ------------------------------------------------------------------- turns
 
 local function answer_path(confirm_path) return (confirm_path:gsub("%.json$", ".answer")) end
@@ -166,6 +238,7 @@ local function start_turn(prompt)
     cancel = t.cancel,
     confirm = t.confirm,
     status = t.status,
+    undone_steps = state.undone_steps,
     question_sound = not state.quiet_questions,
     resource_path = reaper.GetResourcePath(),
     claude = config.claude,
@@ -179,6 +252,7 @@ local function start_turn(prompt)
   -- downloaded project's folder could hold a "creaper" package of its own).
   reaper.ExecProcess(string.format('"%s" -I -m creaper chat-turn "%s"', config.python, t.request), -1)
   turn = t
+  state.undone_steps = nil
   save_state()
 end
 
@@ -315,6 +389,7 @@ end
 local function new_chat()
   if turn then return end
   state.session_id = nil
+  state.undone_steps = nil
   state.conversation = nil -- a new conversation: what was allowed in the last one is asked again
   state.messages = {}
   save_state()
@@ -593,7 +668,7 @@ end
 
 local function send()
   local prompt = input:gsub("^%s+", ""):gsub("%s+$", "")
-  if prompt == "" or turn then return end
+  if prompt == "" or turn or undoing then return end
   if not bridge_running() then start_bridge() end
   add_message("user", prompt)
   input = ""
@@ -602,6 +677,7 @@ end
 
 local function frame()
   poll_turn()
+  poll_undo()
 
   if dock_request then
     ImGui.SetNextWindowDockID(ctx, dock_request)
@@ -666,13 +742,20 @@ local function frame()
       if ImGui.Button(ctx, "Stop") then stop_turn() end
     else
       if ImGui.Button(ctx, "Send") then send() focus_input = true end
+      ImGui.SameLine(ctx)
+      if ImGui.Button(ctx, undoing and "Undoing..." or "Undo last turn") then start_undo() end
+      if ImGui.IsItemHovered(ctx) then
+        ImGui.SetTooltip(ctx, "Take back everything Claude changed in its last turn. Your own edits are never undone:\n"
+          .. "it stops at the first one. Ctrl+Z goes back one step at a time, and\n"
+          .. "View > Undo History can bring everything back.")
+      end
     end
     ImGui.SameLine(ctx)
     if turn then
       -- A render holds all of REAPER, this panel included: this line stays on screen while it does.
       ImGui.TextDisabled(ctx, "REAPER pauses while it renders (mixing, mastering, exporting): typing and paste work again when it's done.")
     else
-      ImGui.TextDisabled(ctx, "Enter sends, Ctrl+Enter adds a line. Ctrl+Z undoes Claude's changes.")
+      ImGui.TextDisabled(ctx, "Enter sends, Ctrl+Enter adds a line.")
     end
     ImGui.End(ctx)
   end

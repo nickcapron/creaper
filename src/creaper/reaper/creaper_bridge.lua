@@ -1,6 +1,6 @@
 -- @description creaper bridge: lets Claude work in REAPER through the creaper MCP server
 -- @author nickcapron
--- @version 0.64.0
+-- @version 0.65.0
 -- @link https://github.com/nickcapron/creaper
 -- @provides
 --   [nomain] creaper_json.lua
@@ -13,7 +13,7 @@
 --   Every change it makes is a named undo point ("creaper: ..."), so Ctrl+Z
 --   reverts anything Claude did.
 
-local BRIDGE_VERSION = "0.64.0"
+local BRIDGE_VERSION = "0.65.0"
 local PROTOCOL = 2
 
 ----------------------------------------------------------------------- JSON
@@ -67,6 +67,39 @@ do
   end
 end
 
+-- REAPER doesn't notice these edits by itself: an undo block that only makes a MIDI item
+-- or adds notes leaves no undo step, so Ctrl+Z skipped back over it, and undoing a later
+-- change could take the item away (seen in 7.58: undoing a freeze lost the track's notes).
+-- Every item they touch is remembered here, and with_undo tells REAPER about it.
+local midi_touched = {}
+do
+  local function watch(name, item_of)
+    local original = reaper[name]
+    reaper[name] = function(first, ...)
+      local result = table.pack(original(first, ...))
+      local ok, item = pcall(item_of, first, result[1])
+      if ok and item then midi_touched[item] = true end
+      return table.unpack(result, 1, result.n)
+    end
+  end
+  local function of_take(take) return reaper.GetMediaItemTake_Item(take) end
+  for _, name in ipairs({ "MIDI_InsertNote", "MIDI_DeleteNote", "MIDI_InsertCC", "MIDI_DeleteCC",
+                          "MIDI_InsertTextSysexEvt", "MIDI_DeleteTextSysexEvt" }) do
+    watch(name, of_take)
+  end
+  watch("MIDI_SetItemExtents", function(item) return item end)
+  watch("CreateNewMIDIItemInProj", function(_, item) return item end)
+end
+
+local function mark_midi_touched()
+  for item in pairs(midi_touched) do
+    if reaper.ValidatePtr(item, "MediaItem*") then
+      reaper.MarkTrackItemsDirty(reaper.GetMediaItem_Track(item), item)
+    end
+  end
+  midi_touched = {}
+end
+
 local function round(x, places)
   local m = 10 ^ (places or 3)
   return math.floor(x * m + 0.5) / m
@@ -77,12 +110,70 @@ local function amp_to_db(a)
 end
 local function db_to_amp(db) return 10 ^ (db / 20) end
 
+-- Which of Claude's turns and tool calls an undo step belongs to, kept in the step's own
+-- name: "creaper #12.3: add ReaComp to Vocal" is the third tool call that changed something
+-- in turn 12. REAPER's undo history is the only record that stays right when the user
+-- presses Ctrl+Z or edits in between, so undo_group reads the groups back from there.
+-- A request names its turn (the chat panel's: one per message) and its tool call; outside
+-- the panel nobody knows where a message starts, so each tool call is a turn of its own.
+local undo_groups = { tag = nil, turns = {} }
+
+-- The numbers this request's steps carry. The turn counter outlives REAPER's session: a
+-- project can be saved with its undo history, and an old #3 must not join a new one.
+function undo_groups.numbers()
+  local tag = undo_groups.tag
+  local key = tag and (tag.turn or tag.job)
+  if not key then return nil end
+  local turn = undo_groups.turns[key]
+  if not turn then
+    local n = (math.tointeger(tonumber(reaper.GetExtState("creaper", "undo_turn"))) or 0) + 1
+    reaper.SetExtState("creaper", "undo_turn", tostring(n), true)
+    turn = { n = n, jobs = {}, count = 0, below = {} }
+    undo_groups.turns[key] = turn
+    undo_groups.turns[n] = turn
+  end
+  local job = tag.job or ""
+  if not turn.jobs[job] then
+    turn.count = turn.count + 1
+    turn.jobs[job] = turn.count
+  end
+  return turn, turn.jobs[job]
+end
+
+-- The name for a step about to be made. Remembers what lay under the turn's and the tool
+-- call's first step in this project, so an undo can tell whether it got all the way down.
+function undo_groups.label(description)
+  local turn, job = undo_groups.numbers()
+  if not turn then return "creaper: " .. description end
+  local project, under = tostring(reaper.EnumProjects(-1)), reaper.Undo_CanUndo2(0) or ""
+  local below = turn.below[project] or { jobs = {} }
+  turn.below[project] = below
+  below.turn = below.turn or under
+  below.jobs[job] = below.jobs[job] or under
+  return string.format("creaper #%d.%d: %s", turn.n, job, description)
+end
+
+-- Saving under a new name reopens the project, and its undo history starts empty: what the
+-- turns did before can't be undone any more, so an undo of one is never complete.
+function undo_groups.history_lost()
+  local project = tostring(reaper.EnumProjects(-1))
+  for _, turn in pairs(undo_groups.turns) do
+    local below = turn.below[project]
+    if below then
+      below.turn = "(the project was reopened)"
+      for job in pairs(below.jobs) do below.jobs[job] = below.turn end
+    end
+  end
+end
+
 local function with_undo(description, fn)
+  local label = undo_groups.label(description)
   reaper.Undo_BeginBlock2(0)
   reaper.PreventUIRefresh(1)
   local ok, result = pcall(fn)
+  pcall(mark_midi_touched)
   reaper.PreventUIRefresh(-1)
-  reaper.Undo_EndBlock2(0, "creaper: " .. description, -1)
+  reaper.Undo_EndBlock2(0, label, -1)
   reaper.TrackList_AdjustWindows(false)
   reaper.UpdateArrange()
   if not ok then error(result, 0) end
@@ -1865,6 +1956,65 @@ function commands.undo(p)
   return { undone = undone }
 end
 
+-- Steps that only move the selection or the cursor (REAPER's own names for them). Clicking
+-- an item after a turn makes one; it mustn't stand in the way of undoing the turn.
+local SELECTION_STEPS = { ["change track selection"] = true, ["change media item selection"] = true,
+  ["time selection change"] = true, ["loop points and time selection change"] = true,
+  ["move edit cursor"] = true, ["change envelope point selection"] = true }
+local UNDO_GROUP_S = 1.5
+
+-- Undoes the latest turn (scope "turn") or tool call ("tool") that changed this project,
+-- every step of it, and never an edit of the user's: it stops at the first step that isn't
+-- the group's. Undoing a hundred steps on a project full of synths takes a while, so each
+-- request works for UNDO_GROUP_S and answers more = true; the caller asks again with the
+-- `group` it was given, and REAPER stays awake in between.
+function commands.undo_group(p)
+  local by_tool = p.scope == "tool"
+  local function group_of(description)
+    local turn, job = (description or ""):match("^creaper #(%d+)%.(%d+): ")
+    if not turn then return nil end
+    return by_tool and (turn .. "." .. job) or turn
+  end
+  local started, group, undone, passed = reaper.time_precise(), p.group, {}, 0
+  local more = false
+  while true do
+    local description = reaper.Undo_CanUndo2(0)
+    if not description then break end
+    local this = group_of(description)
+    local selection = not this and SELECTION_STEPS[description:lower()]
+    if not selection and (not this or (group and this ~= group)) then break end
+    if #undone > 0 and reaper.time_precise() - started > UNDO_GROUP_S then more = true break end
+    local count = reaper.GetProjectStateChangeCount(0)
+    reaper.Undo_DoUndo2(0)
+    if reaper.GetProjectStateChangeCount(0) == count then break end -- REAPER didn't do it
+    if this then
+      group, passed = this, 0
+      undone[#undone + 1] = description:match("^creaper #[%d%.]+: (.*)$")
+    else
+      passed = passed + 1
+    end
+  end
+  -- Selection steps passed over with nothing of the group under them: put them back.
+  for _ = 1, passed do reaper.Undo_DoRedo2(0) end
+
+  local out = { group = group, undone = undone, more = more or nil }
+  local next_step = reaper.Undo_CanUndo2(0)
+  if not more then out.next_step = next_step end
+  if group and not more then
+    local n, job = group:match("^(%d+)%.?(%d*)$")
+    local turn = undo_groups.turns[math.tointeger(tonumber(n))]
+    local project = tostring(reaper.EnumProjects(-1))
+    local below = turn and turn.below[project]
+    if below then
+      -- Known only for turns made since this bridge started.
+      local expected = by_tool and below.jobs[math.tointeger(tonumber(job))] or (not by_tool and below.turn) or nil
+      if expected then out.complete = expected == (next_step or "") end
+      for other in pairs(turn.below) do if other ~= project and not by_tool then out.other_tabs = true end end
+    end
+  end
+  return out
+end
+
 -- An action by number or name: its number, its name in REAPER's language, and its own
 -- name, which doesn't change with the language: "" for REAPER's built-in actions,
 -- "RS<hash>" for a script, 32 hex digits for a custom action, the extension's name
@@ -1915,7 +2065,17 @@ function commands.run_action(p)
     fail("\"" .. name .. "\" is a script or a custom action, which can do anything on the computer: "
       .. "creaper doesn't run those. The user can run it from REAPER's action list.")
   end
-  reaper.Main_OnCommand(id, 0)
+  if id == 40029 or id == 40030 then -- Edit: Undo, Edit: Redo: never inside an undo block
+    reaper.Main_OnCommand(id, 0)
+  else
+    -- In a block, so the step is named as creaper's and goes with its turn (an action that
+    -- changes nothing leaves no step). The action may switch tabs: the block is this project's.
+    local project, label = reaper.EnumProjects(-1), undo_groups.label(name)
+    reaper.Undo_BeginBlock2(project)
+    local ok, err = pcall(reaper.Main_OnCommand, id, 0)
+    if reaper.ValidatePtr(project, "ReaProject*") then reaper.Undo_EndBlock2(project, label, -1) end
+    if not ok then error(err, 0) end
+  end
   return { ran = name, command_id = id }
 end
 
@@ -2235,6 +2395,7 @@ function commands.save_project(p)
     reaper.Main_SaveProjectEx(proj, p.path, 0)
     if not reaper.file_exists(p.path) then fail("REAPER couldn't write " .. p.path) end
     reaper.Main_openProject("noprompt:" .. p.path)
+    undo_groups.history_lost()
     restored, plugins = restore_fx_params(snap)
     if restored > 0 then reaper.Main_SaveProject(0, false) end
   end
@@ -3361,7 +3522,9 @@ function commands.media_online(p)
     local ok, value = reaper.get_config_var_string("offlineinact")
     out.offline_when_inactive = ok and (tonumber(value) or 0) ~= 0 or nil
     if p.fix then
-      with_items_selected(offline, function() reaper.Main_OnCommand(SELECTED_MEDIA_ONLINE, 0) end)
+      with_undo("bring media online", function()
+        with_items_selected(offline, function() reaper.Main_OnCommand(SELECTED_MEDIA_ONLINE, 0) end)
+      end)
       out.still_offline = #(offline_items())
     end
   end
@@ -3508,7 +3671,7 @@ function commands.apply_track_template(p)
   if not reaper.file_exists(path) then fail("there's no track template called " .. p.name) end
   local before = reaper.CountTracks(0)
   -- Opening a track template adds its tracks to the project (after the selected track).
-  reaper.Main_openProject(path)
+  with_undo("add track template " .. name, function() reaper.Main_openProject(path) end)
   local added = {}
   for i = 0, reaper.CountTracks(0) - 1 do
     local t = reaper.GetTrack(0, i)
@@ -3535,7 +3698,9 @@ function commands.freeze_tracks(p)
   for _, ref in ipairs(p.tracks or {}) do tracks[#tracks + 1] = get_track(ref) end
   if #tracks == 0 then fail("give the tracks") end
   local action = p.unfreeze and 41644 or (p.mono and 40901 or 41223)
-  with_tracks_selected(tracks, function() reaper.Main_OnCommand(action, 0) end)
+  with_undo(p.unfreeze and "unfreeze tracks" or "freeze tracks", function()
+    with_tracks_selected(tracks, function() reaper.Main_OnCommand(action, 0) end)
+  end)
   local out = {}
   for _, t in ipairs(tracks) do
     local frozen = reaper.BR_GetMediaTrackFreezeCount and reaper.BR_GetMediaTrackFreezeCount(t) or nil
@@ -4608,10 +4773,13 @@ local function handle(raw)
     return { id = req.id, ok = false,
              error = "this bridge (v" .. BRIDGE_VERSION .. ") doesn't know '" .. tostring(req.cmd) .. "'; update creaper_bridge.lua" }
   end
+  undo_groups.tag = { turn = type(req.turn) == "string" and req.turn or nil,
+                      job = type(req.job) == "string" and req.job or nil }
   local ok2, result = xpcall(fn, function(e)
     if type(e) == "table" then return e end
     return { message = tostring(e), traceback = debug.traceback("", 2) }
   end, req.params or {})
+  undo_groups.tag = nil
   if ok2 then return { id = req.id, ok = true, result = result } end
   return { id = req.id, ok = false, error = result.message, traceback = result.traceback }
 end

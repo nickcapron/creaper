@@ -59,7 +59,7 @@ own Claude account; no API key needed.
 | **Remember** | Notes Claude keeps between sessions: your taste, plugin quirks, mix lessons |
 | **Check by measuring** | Claude can't hear, so it measures what a listener would notice: whether the song develops or just loops (bars that copy other bars, sections that copy earlier ones, the energy arc across sections, the length against the genre's form); whether a part plays like a performance or a machine (timing, accents, swing, fills); each track's level in every section against its role, and each drum's level on a one-track kit; how understandable a vocal's words are, alone and in the mix (STOI); whether each part is in tune; and a spectrogram picture of the song it can look at |
 | **Analyze** | Render the mix or one track and measure integrated/short-term loudness (LUFS), loudness range, true peak, clipping, crest factor, stereo correlation (including the low end), frequency balance by band and octave, harshness, sibilance and mud over time and narrow resonances, with a loudness timeline in bars |
-| **Control** | Play a range of bars, stop, move the cursor, undo, run any REAPER action |
+| **Control** | Play a range of bars, stop, move the cursor, undo a step, a tool call or a whole turn, run any REAPER action |
 
 Claude Code keeps only the first 4,096 characters of a server's instructions, so creaper's
 are short: a map of the jobs, with each job's rules (a song, a mix, sound effects, vocals,
@@ -307,7 +307,7 @@ That line runs the installer as it is on `main` today. To run exactly the instal
 that was released with a version (the one you read), use the tagged one instead:
 
 ```powershell
-irm https://raw.githubusercontent.com/nickcapron/creaper/v0.64.0/install.ps1 | iex
+irm https://raw.githubusercontent.com/nickcapron/creaper/v0.65.0/install.ps1 | iex
 ```
 
 Either way the creaper it installs is the released version, and a Python installer it
@@ -318,7 +318,7 @@ downloads is only run if it's signed by the Python Software Foundation.
 You need Python 3.10 or newer.
 
 ```bash
-pip install https://github.com/nickcapron/creaper/archive/refs/tags/v0.64.0.zip
+pip install https://github.com/nickcapron/creaper/archive/refs/tags/v0.65.0.zip
 creaper setup
 ```
 
@@ -340,13 +340,13 @@ individual steps are below if you'd rather do them yourself.
 - `creaper[analysis]`: librosa's beat tracker, for finding the bars of reference tracks.
 
 ```bash
-pip install "creaper[ml] @ https://github.com/nickcapron/creaper/archive/refs/tags/v0.64.0.zip"
+pip install "creaper[ml] @ https://github.com/nickcapron/creaper/archive/refs/tags/v0.65.0.zip"
 ```
 
 **1. Install creaper** (manual steps)
 
 ```bash
-pip install https://github.com/nickcapron/creaper/archive/refs/tags/v0.64.0.zip
+pip install https://github.com/nickcapron/creaper/archive/refs/tags/v0.65.0.zip
 ```
 
 **2. Install the bridge script into REAPER**
@@ -536,7 +536,11 @@ HFC) are for non-commercial use only.
 
 ## Good to know
 
-- **Undo.** Each tool call is one undo step. Claude can also call `undo` itself.
+- **Undo.** A simple edit is one undo step; a big job is many (a whole mix is about 100).
+  **Undo last turn** in the panel takes back everything Claude changed in its last turn at
+  once, and you can ask Claude to undo its last tool call or turn. Both stop at your own
+  edits. In REAPER's undo history, `creaper #12.3: add ReaComp to Vocal` is the third tool
+  call of turn 12.
 - **Your render settings** are saved and restored around every analysis render, and
   rendered files are deleted afterwards (set `CREAPER_KEEP_RENDERS=1` to keep them in
   `<resource path>/creaper/renders`).
@@ -545,7 +549,7 @@ HFC) are for non-commercial use only.
   server's environment.
 - **Updating:** on Windows, run the installer command again. Otherwise
   `pip install --upgrade https://github.com/nickcapron/creaper/archive/refs/tags/<version>.zip`
-  with the newest release's tag (for this README, `v0.64.0`),
+  with the newest release's tag (for this README, `v0.65.0`),
   then `creaper install-bridge` again and restart the bridge. A newly started bridge takes
   over from a running one, so you don't need to restart REAPER.
 

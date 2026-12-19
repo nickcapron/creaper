@@ -30,6 +30,13 @@ local F = {
   sysex_stuck = false,    -- MIDI_DeleteTextSysexEvt refuses
   raise_in = {},          -- [function name] = true: that API call raises (REAPER misbehaving)
   recorded_file = "take.wav",
+  project = "project A",  -- the active tab
+  undo = {},              -- [project] = { names, the latest last }; see F.edit
+  redo = {},
+  marked = {},            -- the items MarkTrackItemsDirty was told about, in order
+  changes = 0,            -- GetProjectStateChangeCount
+  changed = true,         -- whether the next undo block holds a change (REAPER adds no step for one that doesn't)
+  undo_seconds = 0,       -- how long one undo takes
 }
 
 -- Functions the bridge asks for before it uses them (they came with later REAPERs).
@@ -175,8 +182,42 @@ function reaper.set_config_var_string(name, value)
   return true
 end
 
+local function history(which, project)
+  if project == nil or project == 0 then project = F.project end
+  which[project] = which[project] or {}
+  return which[project]
+end
+
+-- A step in the undo history, made by the user (or by a block, below).
+function F.edit(name, project)
+  local steps = history(F.undo, project)
+  steps[#steps + 1] = name
+  F.redo[project or F.project] = {}
+  F.changes = F.changes + 1
+end
+
+local function move_step(from, to)
+  local steps = history(from)
+  if #steps == 0 then return 0 end
+  local other = history(to)
+  other[#other + 1] = table.remove(steps)
+  F.changes, F.now = F.changes + 1, F.now + F.undo_seconds
+  return 1
+end
+
 function reaper.Undo_BeginBlock2() end
-function reaper.Undo_EndBlock2() end
+function reaper.Undo_EndBlock2(project, name)
+  if F.changed then F.edit(name, project ~= 0 and project or nil) end
+end
+function reaper.Undo_CanUndo2(project)
+  local steps = history(F.undo, project)
+  return steps[#steps]
+end
+function reaper.Undo_DoUndo2() return move_step(F.undo, F.redo) end
+function reaper.Undo_DoRedo2() return move_step(F.redo, F.undo) end
+function reaper.GetProjectStateChangeCount() return F.changes end
+function reaper.EnumProjects() return F.project, "" end
+function reaper.ValidatePtr(p) return p ~= nil end
 function reaper.PreventUIRefresh() end
 function reaper.TrackList_AdjustWindows() end
 function reaper.UpdateArrange() end
@@ -519,6 +560,21 @@ function reaper.MIDI_InsertNote(take, _, _, from, to, chan, pitch, velocity)
   take.notes[#take.notes + 1] = { from = from, to = to, chan = chan, pitch = pitch, velocity = velocity }
   return true
 end
+function reaper.MIDI_DeleteNote(take, i) return table.remove(take.notes, i + 1) ~= nil end
+function reaper.MIDI_InsertCC(take, _, _, at, kind, chan, a, b)
+  take.ccs = take.ccs or {}
+  take.ccs[#take.ccs + 1] = { at = at, kind = kind, chan = chan, a = a, b = b }
+  return true
+end
+function reaper.MIDI_DeleteCC(take, i) return table.remove(take.ccs or {}, i + 1) ~= nil end
+function reaper.MIDI_SetItemExtents() return true end
+function reaper.GetMediaItemTake_Item(take)
+  for _, item in ipairs(all_items()) do
+    if index_of(item.takes, take) then return item end
+  end
+end
+-- REAPER makes no undo step for MIDI edits unless it's told the item changed.
+function reaper.MarkTrackItemsDirty(_, item) F.marked[#F.marked + 1] = item.guid end
 function reaper.MIDI_Sort() end
 function reaper.MIDI_GetPPQPosFromProjTime(_, t) return t * 1920 end
 
