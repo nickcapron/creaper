@@ -128,11 +128,19 @@ def test_a_processor_takes_the_users_sound_at_any_rate(rig):
         rig.zt.zoia_patch(action="preview", name="Bar", audio=str(wav))
 
 
+def _told(fn, name):
+    """What a tool's argument tells the model. Python 3.10 wraps an argument whose default is
+    None in Optional[...], so there the description sits one level further in."""
+    hint = typing.get_type_hints(fn, include_extras=True)[name]
+    if not hasattr(hint, "__metadata__"):
+        hint = next(a for a in typing.get_args(hint) if hasattr(a, "__metadata__"))
+    return hint.__metadata__[0].description
+
+
 def test_the_text_takes_its_counts_from_the_code(rig):
-    hints = typing.get_type_hints(rig.zt.zoia_probe, include_extras=True)
     n = len(zp.probe_table())
-    assert f"the first of the {n + 4} slots ({n + 1} with voice_copies=1)" in hints["first_slot"].__metadata__[0].description
-    cc = typing.get_type_hints(rig.zt.zoia_patch, include_extras=True)["first_cc"].__metadata__[0].description
+    assert f"the first of the {n + 4} slots ({n + 1} with voice_copies=1)" in _told(rig.zt.zoia_probe, "first_slot")
+    cc = _told(rig.zt.zoia_patch, "first_cc")
     assert "0, 32, 60-64 skipped" in cc
 
 
